@@ -261,7 +261,7 @@
     },
     "TableSession": {
       "title": "TableSession",
-      "description": "Per-visit server-validated ordering session bound to an authenticated guest UID, verified tableCode, tableId, active table epoch, and server creation time.",
+      "description": "Per-visit server-validated ordering session bound to an authenticated guest UID, verified tableCode, tableId, active table epoch, server creation time, and latest successful payment timestamp (10-minute post-payment inactivity countdown).",
       "type": "object",
       "properties": {
         "sessionId": { "type": "string", "minLength": 20, "maxLength": 64, "pattern": "^[a-zA-Z0-9_-]+$" },
@@ -271,7 +271,8 @@
         "epoch": { "type": "integer" },
         "status": { "type": "string", "enum": ["active", "closed"] },
         "createdAt": { "type": "string", "format": "date-time" },
-        "closedAt": { "type": "string", "format": "date-time" }
+        "closedAt": { "type": "string", "format": "date-time" },
+        "lastPaidAt": { "type": "string", "format": "date-time" }
       },
       "required": ["sessionId", "tableId", "tableCode", "uid", "epoch", "status", "createdAt", "closedAt"]
     }

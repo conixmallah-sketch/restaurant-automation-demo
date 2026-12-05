@@ -185,5 +185,6 @@ export interface TableSessionRecord {
   status: TableSessionStatus;
   createdAt: Timestamp | null;
   closedAt: Timestamp | null;
+  lastPaidAt?: Timestamp | null;
 }
 

@@ -92,7 +92,12 @@ service cloud.firestore {
         && get(/databases/$(database)/documents/tableSessions/$(sessionId)).data.tableId == tableId
         && get(/databases/$(database)/documents/tableSessions/$(sessionId)).data.status == 'active'
         && get(/databases/$(database)/documents/tableSessions/$(sessionId)).data.epoch == currentTableEpoch(tableId)
-        && request.time < get(/databases/$(database)/documents/tableSessions/$(sessionId)).data.createdAt + duration.value(6, 'h');
+        && request.time < get(/databases/$(database)/documents/tableSessions/$(sessionId)).data.createdAt + duration.value(6, 'h')
+        && (
+          !('lastPaidAt' in get(/databases/$(database)/documents/tableSessions/$(sessionId)).data) ||
+          get(/databases/$(database)/documents/tableSessions/$(sessionId)).data.lastPaidAt == null ||
+          request.time < get(/databases/$(database)/documents/tableSessions/$(sessionId)).data.lastPaidAt + duration.value(10, 'm')
+        );
     }
 
     function hasActiveWifiGrant() {
@@ -212,7 +217,7 @@ service cloud.firestore {
           'sessionId', 'tableId', 'tableCode', 'uid', 'epoch', 'status', 'createdAt', 'closedAt'
         ])
         && data.keys().hasOnly([
-          'sessionId', 'tableId', 'tableCode', 'uid', 'epoch', 'status', 'createdAt', 'closedAt'
+          'sessionId', 'tableId', 'tableCode', 'uid', 'epoch', 'status', 'createdAt', 'closedAt', 'lastPaidAt'
         ])
         && isValidSessionId(data.sessionId)
         && isValidTableNumberId(data.tableId)
@@ -221,7 +226,8 @@ service cloud.firestore {
         && data.epoch is int && data.epoch >= 1 && data.epoch <= 10000000
         && data.status is string && data.status in ['active', 'closed']
         && data.createdAt is timestamp
-        && (data.closedAt == null || data.closedAt is timestamp);
+        && (data.closedAt == null || data.closedAt is timestamp)
+        && (!('lastPaidAt' in data) || data.lastPaidAt == null || data.lastPaidAt is timestamp);
     }
 
     function isValidWifiGrant(data) {
@@ -538,7 +544,7 @@ service cloud.firestore {
       allow delete: if isSignedIn() && isValidTableNumberId(tableId) && isOwner();
     }
 
-    // Server-validated per-visit table sessions: customer creates active session bound to UID + verified tableCode + current epoch; owner closes/deletes
+    // Server-validated per-visit table sessions: customer creates active session bound to UID + verified tableCode + current epoch; owner records payment inactivity timer or closes/deletes
     match /tableSessions/{sessionId} {
       allow get: if isSignedIn() && isValidSessionId(sessionId) && (
         isOwner() ||
@@ -555,6 +561,7 @@ service cloud.firestore {
         && incoming().uid == request.auth.uid
         && incoming().status == 'active'
         && incoming().closedAt == null
+        && (!('lastPaidAt' in incoming()) || incoming().lastPaidAt == null)
         && incoming().createdAt == request.time
         && isActiveConfiguredTableId(incoming().tableId)
         && isValidTableCode(incoming().tableCode)
@@ -571,10 +578,31 @@ service cloud.firestore {
         && incoming().uid == existing().uid
         && incoming().epoch == existing().epoch
         && incoming().createdAt == existing().createdAt
-        && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'closedAt'])
-        && existing().status == 'active'
-        && incoming().status == 'closed'
-        && incoming().closedAt == request.time;
+        && (
+          (
+            incoming().diff(existing()).affectedKeys().hasOnly(['status', 'closedAt'])
+            && existing().status == 'active'
+            && incoming().status == 'closed'
+            && incoming().closedAt == request.time
+          ) ||
+          (
+            incoming().diff(existing()).affectedKeys().hasOnly(['lastPaidAt'])
+            && existing().status == 'active'
+            && incoming().status == 'active'
+            && existing().closedAt == null
+            && existing().epoch == currentTableEpoch(existing().tableId)
+            && request.time < existing().createdAt + duration.value(6, 'h')
+            && (
+              !('lastPaidAt' in existing()) ||
+              existing().lastPaidAt == null ||
+              request.time < existing().lastPaidAt + duration.value(10, 'm')
+            )
+            && (
+              incoming().lastPaidAt == request.time ||
+              (incoming().lastPaidAt == null && 'lastPaidAt' in existing() && existing().lastPaidAt != null)
+            )
+          )
+        );
       allow delete: if isSignedIn() && isValidSessionId(sessionId) && isOwner();
     }
 

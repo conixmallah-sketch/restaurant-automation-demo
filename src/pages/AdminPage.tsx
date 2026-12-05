@@ -48,7 +48,10 @@ import {
 } from '../lib/paymentDue';
 import { dedupeAndSortLiveOrdersNewestFirst } from '../lib/liveOrderSort';
 import { groupActiveOrdersByTable } from '../lib/tableGrouping';
-import { closeAndResetTableSession, closeSingleTableSession } from '../lib/tableSessions';
+import {
+  recordPaymentActivityOnTableSessions,
+  revertPaymentActivityOnTableSessions,
+} from '../lib/tableSessions';
 import { STAFF_BASE_PATH, useRouter } from '../lib/router';
 import {
   computeOrderTotal,
@@ -136,6 +139,7 @@ function AdminDashboardContent() {
   const [optimisticRestoredOrders, setOptimisticRestoredOrders] = useState<Order[]>([]);
   const [undoBusy, setUndoBusy] = useState(false);
   const [undoEntry, setUndoEntry] = useState<{
+    undoKey: string;
     tableId: string;
     orderLabel?: string;
     payMethod: Exclude<PayMethod, ''>;
@@ -153,6 +157,7 @@ function AdminDashboardContent() {
       snapshot: Order;
     }[];
   } | null>(null);
+  const firstPaidSessionIdsRef = useRef<Map<string, string[]>>(new Map());
 
   const soundUnlockedRef = useRef(soundUnlocked);
   const soundEnabledRef = useRef(soundEnabled);
@@ -868,6 +873,15 @@ function AdminDashboardContent() {
       snapshot: o,
     }));
 
+    const undoKey = `${nowSnap}_${tableId}_${paidIds[0]}`;
+    const paidSessionIds = Array.from(
+      new Set(
+        validOrders
+          .map((o) => o.sessionId)
+          .filter((sid): sid is string => typeof sid === 'string' && sid.length > 0)
+      )
+    );
+
     setOptimisticPaidIds((prev) => {
       const next = new Set(prev);
       paidIds.forEach((id) => next.add(id));
@@ -883,6 +897,7 @@ function AdminDashboardContent() {
     });
     setConfirmTableId((cur) => (cur === tableId ? null : cur));
     setUndoEntry({
+      undoKey,
       tableId,
       orderLabel: options?.orderLabel,
       payMethod,
@@ -928,38 +943,18 @@ function AdminDashboardContent() {
           `table_${tableId}`,
           `Marked ${paidIds.length} order(s) paid (${payMethod}) for Table ${tableId}`
         );
-        if (options?.resolveTableCalls) {
-          void closeAndResetTableSession(tableId, { silentAudit: true }).catch(() => {
-            // Non-blocking: payment already committed
-          });
-        } else {
-          const remainingSessionIds = new Set(
-            activeOrders
-              .filter(
-                (o) =>
-                  o.tableId === tableId &&
-                  !paidIdSet.has(o.id) &&
-                  o.status !== 'paid' &&
-                  Boolean(o.sessionId)
-              )
-              .map((o) => o.sessionId as string)
+        if (paidSessionIds.length > 0) {
+          void recordPaymentActivityOnTableSessions(paidSessionIds, nowMsRef.current).then(
+            ({ firstPaidSessionIds }) => {
+              if (firstPaidSessionIds.length > 0) {
+                firstPaidSessionIdsRef.current.set(undoKey, firstPaidSessionIds);
+              }
+            }
           );
-          const sessionIdsToClose = Array.from(
-            new Set(
-              validOrders
-                .map((o) => o.sessionId)
-                .filter(
-                  (sid): sid is string =>
-                    typeof sid === 'string' && sid.length > 0 && !remainingSessionIds.has(sid)
-                )
-            )
-          );
-          if (sessionIdsToClose.length > 0) {
-            void Promise.all(sessionIdsToClose.map((sid) => closeSingleTableSession(sid)));
-          }
         }
       })
       .catch((err) => {
+        firstPaidSessionIdsRef.current.delete(undoKey);
         setOptimisticPaidIds((prev) => {
           const next = new Set(prev);
           paidIds.forEach((id) => next.delete(id));
@@ -1045,6 +1040,11 @@ function AdminDashboardContent() {
       .commit()
       .then(() => {
         setStatsRevision((n) => n + 1);
+        const firstPaidSids = firstPaidSessionIdsRef.current.get(entry.undoKey) || [];
+        firstPaidSessionIdsRef.current.delete(entry.undoKey);
+        if (firstPaidSids.length > 0) {
+          void revertPaymentActivityOnTableSessions(firstPaidSids);
+        }
         void logOwnerAction(
           'payment_undone',
           `table_${entry.tableId}`,

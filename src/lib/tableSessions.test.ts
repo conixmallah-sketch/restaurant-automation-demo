@@ -5,9 +5,11 @@ import {
   isValidTableSessionId,
 } from './qrParams';
 import {
+  computeTableSessionExpiresAtMs,
   evaluateTableSessionValidity,
   EXPIRED_TABLE_SESSION_MESSAGE,
   generateTableSessionId,
+  POST_PAYMENT_SESSION_TIMEOUT_MS,
   TABLE_SESSION_TTL_MS,
 } from './tableSessions';
 
@@ -37,6 +39,7 @@ describe('Table Session Validation', () => {
 
   it('accepts an active session matching UID, table, QR code, epoch, and TTL', () => {
     const nowMs = Date.now();
+    const createdAtMs = nowMs - 15 * 60 * 1000;
     const sid = generateTableSessionId();
     const res = evaluateTableSessionValidity({
       sessionExists: true,
@@ -47,7 +50,8 @@ describe('Table Session Validation', () => {
         uid: 'anon_user_1',
         epoch: 3,
         status: 'active',
-        createdAtMs: nowMs - 15 * 60 * 1000,
+        createdAtMs,
+        lastPaidAtMs: null,
       },
       expectedSessionId: sid,
       expectedTableId: '4',
@@ -61,7 +65,131 @@ describe('Table Session Validation', () => {
       sessionId: sid,
       tableId: '4',
       epoch: 3,
+      createdAtMs,
+      lastPaidAtMs: null,
+      expiresAtMs: createdAtMs + TABLE_SESSION_TTL_MS,
     });
+  });
+
+  it('enforces a 10-minute post-payment inactivity countdown and restarts only on newer payment', () => {
+    const sid = generateTableSessionId();
+    const createdAtMs = 1_700_000_000_000;
+    const firstPaidAtMs = createdAtMs + 12 * 60 * 1000;
+
+    // 1. Remains active at 9m59s after first successful payment
+    const withinWindow = evaluateTableSessionValidity({
+      sessionExists: true,
+      session: {
+        sessionId: sid,
+        tableId: '2',
+        tableCode: 'k9x2p7a',
+        uid: 'anon_user_1',
+        epoch: 1,
+        status: 'active',
+        createdAtMs,
+        lastPaidAtMs: firstPaidAtMs,
+      },
+      expectedSessionId: sid,
+      expectedTableId: '2',
+      expectedTableCode: 'k9x2p7a',
+      expectedUid: 'anon_user_1',
+      currentEpoch: 1,
+      nowMs: firstPaidAtMs + POST_PAYMENT_SESSION_TIMEOUT_MS - 1000,
+    });
+    assert.equal(withinWindow.valid, true);
+    if (withinWindow.valid) {
+      assert.equal(
+        withinWindow.expiresAtMs,
+        firstPaidAtMs + POST_PAYMENT_SESSION_TIMEOUT_MS
+      );
+    }
+
+    // 2. Automatically expires once 10 minutes pass without a newer successful payment
+    const expiredAtTenMin = evaluateTableSessionValidity({
+      sessionExists: true,
+      session: {
+        sessionId: sid,
+        tableId: '2',
+        tableCode: 'k9x2p7a',
+        uid: 'anon_user_1',
+        epoch: 1,
+        status: 'active',
+        createdAtMs,
+        lastPaidAtMs: firstPaidAtMs,
+      },
+      expectedSessionId: sid,
+      expectedTableId: '2',
+      expectedTableCode: 'k9x2p7a',
+      expectedUid: 'anon_user_1',
+      currentEpoch: 1,
+      nowMs: firstPaidAtMs + POST_PAYMENT_SESSION_TIMEOUT_MS,
+    });
+    assert.equal(expiredAtTenMin.valid, false);
+    if (!expiredAtTenMin.valid) {
+      assert.equal(expiredAtTenMin.reason, 'payment_inactivity_expired');
+      assert.equal(expiredAtTenMin.message, EXPIRED_TABLE_SESSION_MESSAGE);
+    }
+
+    // 3. Subsequent successful payment within those 10 minutes restarts countdown from latest payment
+    const secondPaidAtMs = firstPaidAtMs + 7 * 60 * 1000;
+    const restartedWindow = evaluateTableSessionValidity({
+      sessionExists: true,
+      session: {
+        sessionId: sid,
+        tableId: '2',
+        tableCode: 'k9x2p7a',
+        uid: 'anon_user_1',
+        epoch: 1,
+        status: 'active',
+        createdAtMs,
+        lastPaidAtMs: secondPaidAtMs,
+      },
+      expectedSessionId: sid,
+      expectedTableId: '2',
+      expectedTableCode: 'k9x2p7a',
+      expectedUid: 'anon_user_1',
+      currentEpoch: 1,
+      nowMs: firstPaidAtMs + 12 * 60 * 1000,
+    });
+    assert.equal(restartedWindow.valid, true);
+    if (restartedWindow.valid) {
+      assert.equal(
+        restartedWindow.expiresAtMs,
+        secondPaidAtMs + POST_PAYMENT_SESSION_TIMEOUT_MS
+      );
+    }
+
+    // 4. Expires 10 minutes after the latest payment
+    const expiredAfterSecond = evaluateTableSessionValidity({
+      sessionExists: true,
+      session: {
+        sessionId: sid,
+        tableId: '2',
+        tableCode: 'k9x2p7a',
+        uid: 'anon_user_1',
+        epoch: 1,
+        status: 'active',
+        createdAtMs,
+        lastPaidAtMs: secondPaidAtMs,
+      },
+      expectedSessionId: sid,
+      expectedTableId: '2',
+      expectedTableCode: 'k9x2p7a',
+      expectedUid: 'anon_user_1',
+      currentEpoch: 1,
+      nowMs: secondPaidAtMs + POST_PAYMENT_SESSION_TIMEOUT_MS + 1,
+    });
+    assert.equal(expiredAfterSecond.valid, false);
+    if (!expiredAfterSecond.valid) {
+      assert.equal(expiredAfterSecond.reason, 'payment_inactivity_expired');
+    }
+
+    // 5. Expiry deadline caps at 6-hour max visit TTL when payment occurs near end of 6 hours
+    const latePaidAtMs = createdAtMs + TABLE_SESSION_TTL_MS - 2 * 60 * 1000;
+    assert.equal(
+      computeTableSessionExpiresAtMs({ createdAtMs, lastPaidAtMs: latePaidAtMs }),
+      createdAtMs + TABLE_SESSION_TTL_MS
+    );
   });
 
   it('rejects closed sessions and stale-epoch history URLs with the exact expired message', () => {

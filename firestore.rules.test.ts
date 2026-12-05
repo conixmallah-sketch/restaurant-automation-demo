@@ -347,5 +347,33 @@ export const DIRTY_DOZEN_PAYLOADS: AdversarialPayload[] = [
     },
     expectedResult: 'PERMISSION_DENIED',
   },
+  {
+    name: '29. Customer Forging or Resetting lastPaidAt on tableSessions',
+    collection: 'tableSessions',
+    operation: 'update',
+    actor: 'customer',
+    payload: {
+      lastPaidAt: 'serverTimestamp',
+    },
+    expectedResult: 'PERMISSION_DENIED',
+  },
+  {
+    name: '30. Customer Ordering With 10-Minute Post-Payment Expired Session',
+    collection: 'orders',
+    operation: 'create',
+    actor: 'customer',
+    payload: {
+      tableId: '1',
+      uid: 'cust_1',
+      sessionId: 'sess_post_pay_expired_1234',
+      items: [{ id: 'item_1', qty: 1 }],
+      note: '',
+      status: 'new',
+      payMethod: '',
+      billRequested: false,
+      couponCode: '',
+    },
+    expectedResult: 'PERMISSION_DENIED',
+  },
 ];
 

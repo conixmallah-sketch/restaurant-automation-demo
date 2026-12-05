@@ -1322,6 +1322,7 @@ describe('TableOrder Firestore Security Rules (5-Role Confidentiality & Integrit
           status: 'active',
           createdAt: sevenHoursAgo,
           closedAt: null,
+          lastPaidAt: null,
         });
       });
       await assertFails(
@@ -1331,6 +1332,147 @@ describe('TableOrder Firestore Security Rules (5-Role Confidentiality & Integrit
           sessionId: expiredSessId,
           done: false,
           createdAt: serverTimestamp(),
+        })
+      );
+
+      // Post-payment 10-minute inactivity countdown tests:
+      // 1) Customer cannot forge lastPaidAt on session creation
+      await assertFails(
+        setDoc(doc(cust1, 'tableSessions', 'sess_forged_paid_123456'), {
+          sessionId: 'sess_forged_paid_123456',
+          tableId: '1',
+          tableCode: 'hdu1v33',
+          uid: 'anon_sess_1',
+          epoch: 2,
+          status: 'active',
+          createdAt: serverTimestamp(),
+          closedAt: null,
+          lastPaidAt: serverTimestamp(),
+        })
+      );
+
+      // 2) Active session within 10 minutes of lastPaidAt remains valid and owner can restart timer on new payment
+      const activePostPaySess = 'sess_post_pay_active_12345';
+      await assertSucceeds(
+        setDoc(doc(cust1, 'tableSessions', activePostPaySess), {
+          sessionId: activePostPaySess,
+          tableId: '1',
+          tableCode: 'hdu1v33',
+          uid: 'anon_sess_1',
+          epoch: 2,
+          status: 'active',
+          createdAt: serverTimestamp(),
+          closedAt: null,
+          lastPaidAt: null,
+        })
+      );
+      await assertFails(
+        updateDoc(doc(cust1, 'tableSessions', activePostPaySess), {
+          lastPaidAt: serverTimestamp(),
+        })
+      );
+      await assertSucceeds(
+        updateDoc(doc(owner, 'tableSessions', activePostPaySess), {
+          lastPaidAt: serverTimestamp(),
+        })
+      );
+      const postPayOrderBatch = writeBatch(cust1);
+      postPayOrderBatch.set(doc(cust1, 'orders', 'ord_within_10m'), {
+        tableId: '1',
+        uid: 'anon_sess_1',
+        sessionId: activePostPaySess,
+        items: [{ id: 'item_1', qty: 1 }],
+        note: '',
+        status: 'new',
+        payMethod: '',
+        billRequested: false,
+        couponCode: '',
+        createdAt: serverTimestamp(),
+        paidAt: null,
+      });
+      postPayOrderBatch.set(doc(cust1, 'kitchenOrders', 'ord_within_10m'), {
+        orderId: 'ord_within_10m',
+        tableId: '1',
+        items: [{ id: 'item_1', qty: 1 }],
+        note: '',
+        status: 'new',
+        createdAt: serverTimestamp(),
+      });
+      await assertSucceeds(postPayOrderBatch.commit());
+
+      // 3) Once 10 minutes elapse without a newer payment, orders, waiter calls, bill requests, and revival all fail
+      const expiredPostPaySess = 'sess_post_pay_expired_1234';
+      await testEnv.withSecurityRulesDisabled(async (ctx) => {
+        const adminDb = dbOf(ctx);
+        const twentyMinsAgo = Timestamp.fromMillis(Date.now() - 20 * 60 * 1000);
+        const elevenMinsAgo = Timestamp.fromMillis(Date.now() - 11 * 60 * 1000);
+        await setDoc(doc(adminDb, 'tableSessions', expiredPostPaySess), {
+          sessionId: expiredPostPaySess,
+          tableId: '1',
+          tableCode: 'hdu1v33',
+          uid: 'anon_sess_1',
+          epoch: 2,
+          status: 'active',
+          createdAt: twentyMinsAgo,
+          closedAt: null,
+          lastPaidAt: elevenMinsAgo,
+        });
+        await setDoc(doc(adminDb, 'orders', 'ord_expired_post_pay_bill'), {
+          tableId: '1',
+          uid: 'anon_sess_1',
+          sessionId: expiredPostPaySess,
+          items: [{ id: 'item_1', qty: 1 }],
+          note: '',
+          status: 'served',
+          payMethod: '',
+          billRequested: false,
+          couponCode: '',
+          createdAt: twentyMinsAgo,
+          paidAt: null,
+        });
+      });
+
+      await assertFails(
+        setDoc(doc(cust1, 'calls', 'call_after_10m'), {
+          tableId: '1',
+          uid: 'anon_sess_1',
+          sessionId: expiredPostPaySess,
+          done: false,
+          createdAt: serverTimestamp(),
+        })
+      );
+      await assertFails(
+        updateDoc(doc(cust1, 'orders', 'ord_expired_post_pay_bill'), {
+          billRequested: true,
+          payMethod: 'counter',
+        })
+      );
+      const expiredPostPayBatch = writeBatch(cust1);
+      expiredPostPayBatch.set(doc(cust1, 'orders', 'ord_after_10m'), {
+        tableId: '1',
+        uid: 'anon_sess_1',
+        sessionId: expiredPostPaySess,
+        items: [{ id: 'item_1', qty: 1 }],
+        note: '',
+        status: 'new',
+        payMethod: '',
+        billRequested: false,
+        couponCode: '',
+        createdAt: serverTimestamp(),
+        paidAt: null,
+      });
+      expiredPostPayBatch.set(doc(cust1, 'kitchenOrders', 'ord_after_10m'), {
+        orderId: 'ord_after_10m',
+        tableId: '1',
+        items: [{ id: 'item_1', qty: 1 }],
+        note: '',
+        status: 'new',
+        createdAt: serverTimestamp(),
+      });
+      await assertFails(expiredPostPayBatch.commit());
+      await assertFails(
+        updateDoc(doc(owner, 'tableSessions', expiredPostPaySess), {
+          lastPaidAt: serverTimestamp(),
         })
       );
     });

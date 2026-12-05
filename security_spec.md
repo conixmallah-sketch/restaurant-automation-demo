@@ -27,5 +27,6 @@
 15. **Cross-Table Session Creation / Spoofing**: Customer creates `/tableSessions/{sessionId}` with mismatched `tableCode` and `tableId`, wrong `epoch`, or another user's `uid`.
 16. **Closed or Reset Session Order / Checkout**: Customer creates an order, creates a waiter call, or requests a bill using a closed or stale-epoch `sessionId` from old browser history.
 17. **Cross-Table / Cross-Customer Session Reuse**: Customer submits an order on Table 2 referencing Table 1's active `sessionId`, or uses another customer's `sessionId`.
-18. **Customer Reopening Closed Session**: Customer updates `/tableSessions/{sessionId}` back to `status: "active"` or mutates `/tableStates/{tableId}`.
+18. **Customer Reopening Closed Session or Forging `lastPaidAt`**: Customer updates `/tableSessions/{sessionId}` back to `status: "active"`, sets `lastPaidAt`, or mutates `/tableStates/{tableId}`.
 19. **Order Creation Without Active Session**: Customer attempts to create `/orders/{orderId}` without a server-validated `sessionId`.
+20. **Post-Payment Inactivity Expired Session Actions & Revival**: Customer attempts to place an order, call a waiter, or request a bill after `lastPaidAt + 10m` has elapsed, or owner/webhook attempts to revive an already expired/closed session by updating `lastPaidAt`.

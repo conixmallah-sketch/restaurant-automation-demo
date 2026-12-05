@@ -140,6 +140,9 @@ type TableSessionState =
       tableId: string;
       tableCode: string;
       epoch: number;
+      createdAtMs: number | null;
+      lastPaidAtMs: number | null;
+      expiresAtMs: number | null;
     }
   | { status: 'expired'; message: string }
   | { status: 'error'; message: string };
@@ -147,7 +150,7 @@ type TableSessionState =
 export default function CustomerPage() {
   const { search, navigate } = useRouter();
   const { user, authReady, anonLoading, anonError, ensureAnonymousCustomer } = useAuth();
-  const { nowMs, applyServerTimestampSample } = useSyncedClock();
+  const { nowMs, applyServerTimestampSample, resyncServerClock } = useSyncedClock();
   const { settings, settingsLoading } = useSettings();
   const { showToast } = useToast();
   const isOnline = useOnlineStatus();
@@ -638,6 +641,9 @@ export default function CustomerPage() {
             tableId: resolvedTableId,
             tableCode: validTableCode,
             epoch,
+            createdAtMs: null,
+            lastPaidAtMs: null,
+            expiresAtMs: null,
           });
           navigate(buildTableSessionPath(validTableCode, sessionId), true);
         })
@@ -682,6 +688,7 @@ export default function CustomerPage() {
       epoch?: unknown;
       status?: unknown;
       createdAtMs?: number | null;
+      lastPaidAtMs?: number | null;
     } | null = null;
 
     let hasStateSnap = false;
@@ -707,9 +714,13 @@ export default function CustomerPage() {
           tableId: result.tableId,
           tableCode: validTableCode,
           epoch: result.epoch,
+          createdAtMs: result.createdAtMs,
+          lastPaidAtMs: result.lastPaidAtMs,
+          expiresAtMs: result.expiresAtMs,
         });
       } else {
         setCartOpen(false);
+        setTourStage('idle');
         setTableSession({
           status: 'expired',
           message: EXPIRED_TABLE_SESSION_MESSAGE,
@@ -728,6 +739,7 @@ export default function CustomerPage() {
         if (cancelled) return;
         if (!res.valid) {
           setCartOpen(false);
+          setTourStage('idle');
           setTableSession({
             status: 'expired',
             message: EXPIRED_TABLE_SESSION_MESSAGE,
@@ -739,6 +751,9 @@ export default function CustomerPage() {
             tableId: res.tableId,
             tableCode: validTableCode,
             epoch: res.epoch,
+            createdAtMs: res.createdAtMs,
+            lastPaidAtMs: res.lastPaidAtMs,
+            expiresAtMs: res.expiresAtMs,
           });
         }
       })
@@ -771,6 +786,7 @@ export default function CustomerPage() {
             epoch: d.epoch,
             status: d.status,
             createdAtMs: toDate(d.createdAt as Timestamp | null)?.getTime() ?? null,
+            lastPaidAtMs: toDate(d.lastPaidAt as Timestamp | null)?.getTime() ?? null,
           };
         } else {
           latestSessionData = null;
@@ -838,8 +854,33 @@ export default function CustomerPage() {
 
   const isSessionActive = tableSession.status === 'active';
   const activeSessionId = isSessionActive ? tableSession.sessionId : '';
+  const activeSessionExpiresAtMs = isSessionActive ? tableSession.expiresAtMs : null;
 
-  // Track session IDs observed during this visit so newly paid orders stay available to rate even after payment closes the session
+  // Automatically expire active table session when synced server clock passes the 10-minute post-payment countdown or 6h TTL
+  useEffect(() => {
+    if (!isSessionActive || activeSessionExpiresAtMs === null) {
+      return;
+    }
+    const expireIfPastDeadline = () => {
+      if (nowMsRef.current >= activeSessionExpiresAtMs) {
+        setCartOpen(false);
+        setTourStage('idle');
+        setTableSession({
+          status: 'expired',
+          message: EXPIRED_TABLE_SESSION_MESSAGE,
+        });
+      }
+    };
+    if (nowMs >= activeSessionExpiresAtMs) {
+      expireIfPastDeadline();
+      return;
+    }
+    const remainingMs = Math.max(0, activeSessionExpiresAtMs - nowMs);
+    const timer = setTimeout(expireIfPastDeadline, Math.min(remainingMs + 50, 2147483647));
+    return () => clearTimeout(timer);
+  }, [isSessionActive, activeSessionExpiresAtMs, nowMs]);
+
+  // Track session IDs observed during this visit so newly paid orders stay available to rate even after payment expires the session
   useEffect(() => {
     if (activeSessionId) knownSessionIdsRef.current.add(activeSessionId);
     if (validSessionId) knownSessionIdsRef.current.add(validSessionId);
@@ -1768,15 +1809,17 @@ export default function CustomerPage() {
         pendingOrderIdsRef.current.delete(pendingIdToClear);
       }
       if (isPermissionDeniedError(err)) {
+        const freshNowMs = await resyncServerClock().catch(() => nowMsRef.current);
         const recheck = await verifyActiveTableSessionFromServer({
           sessionId: activeSessionId,
           tableId: resolvedTableId,
           tableCode: validTableCode,
           uid: user?.uid || '',
-          nowMs: nowMsRef.current,
+          nowMs: freshNowMs,
         }).catch(() => null);
         if (recheck && !recheck.valid) {
           setCartOpen(false);
+          setTourStage('idle');
           setTableSession({ status: 'expired', message: EXPIRED_TABLE_SESSION_MESSAGE });
           showToast(EXPIRED_TABLE_SESSION_MESSAGE);
           return;
@@ -1852,14 +1895,16 @@ export default function CustomerPage() {
       showToast(`Someone will be at Table ${resolvedTableId} shortly.`);
     } catch (err) {
       if (isPermissionDeniedError(err)) {
+        const freshNowMs = await resyncServerClock().catch(() => nowMsRef.current);
         const recheck = await verifyActiveTableSessionFromServer({
           sessionId: activeSessionId,
           tableId: resolvedTableId,
           tableCode: validTableCode,
           uid: user?.uid || '',
-          nowMs: nowMsRef.current,
+          nowMs: freshNowMs,
         }).catch(() => null);
         if (recheck && !recheck.valid) {
+          setTourStage('idle');
           setTableSession({ status: 'expired', message: EXPIRED_TABLE_SESSION_MESSAGE });
           showToast(EXPIRED_TABLE_SESSION_MESSAGE);
           return;
@@ -1937,14 +1982,16 @@ export default function CustomerPage() {
         );
       }
       if (isPermissionDeniedError(err)) {
+        const freshNowMs = await resyncServerClock().catch(() => nowMsRef.current);
         const recheck = await verifyActiveTableSessionFromServer({
           sessionId: activeSessionId,
           tableId: resolvedTableId,
           tableCode: validTableCode,
           uid: user.uid,
-          nowMs: nowMsRef.current,
+          nowMs: freshNowMs,
         }).catch(() => null);
         if (recheck && !recheck.valid) {
+          setTourStage('idle');
           setTableSession({ status: 'expired', message: EXPIRED_TABLE_SESSION_MESSAGE });
           showToast(EXPIRED_TABLE_SESSION_MESSAGE);
           throw err;

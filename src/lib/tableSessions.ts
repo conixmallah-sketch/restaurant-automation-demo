@@ -27,6 +27,9 @@ export const EXPIRED_TABLE_SESSION_MESSAGE =
 /** Maximum server-validated session lifetime (matches duration.value(6, 'h') in firestore.rules). */
 export const TABLE_SESSION_TTL_MS = 6 * 60 * 60 * 1000;
 
+/** Post-payment inactivity expiry window (matches duration.value(10, 'm') in firestore.rules). */
+export const POST_PAYMENT_SESSION_TIMEOUT_MS = 10 * 60 * 1000;
+
 const SESSION_ID_ALPHABET =
   'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789';
 const SESSION_RANDOM_LEN = 22;
@@ -39,7 +42,8 @@ export type TableSessionInvalidReason =
   | 'table_mismatch'
   | 'code_mismatch'
   | 'uid_mismatch'
-  | 'expired';
+  | 'expired'
+  | 'payment_inactivity_expired';
 
 export interface TableSessionEvaluationInput {
   sessionExists: boolean;
@@ -51,6 +55,7 @@ export interface TableSessionEvaluationInput {
     epoch?: unknown;
     status?: unknown;
     createdAtMs?: number | null;
+    lastPaidAtMs?: number | null;
   } | null;
   expectedSessionId: string;
   expectedTableId: string;
@@ -66,12 +71,35 @@ export type TableSessionValidationResult =
       sessionId: string;
       tableId: string;
       epoch: number;
+      createdAtMs: number | null;
+      lastPaidAtMs: number | null;
+      expiresAtMs: number | null;
     }
   | {
       valid: false;
       reason: TableSessionInvalidReason;
       message: string;
     };
+
+/**
+ * Computes the earliest deadline at which an active session will automatically expire:
+ * either 6 hours after session creation OR 10 minutes after the latest successful payment.
+ */
+export function computeTableSessionExpiresAtMs(params: {
+  createdAtMs?: number | null;
+  lastPaidAtMs?: number | null;
+}): number | null {
+  const createdDeadline =
+    typeof params.createdAtMs === 'number' && Number.isFinite(params.createdAtMs)
+      ? params.createdAtMs + TABLE_SESSION_TTL_MS
+      : Infinity;
+  const paymentDeadline =
+    typeof params.lastPaidAtMs === 'number' && Number.isFinite(params.lastPaidAtMs)
+      ? params.lastPaidAtMs + POST_PAYMENT_SESSION_TIMEOUT_MS
+      : Infinity;
+  const earliest = Math.min(createdDeadline, paymentDeadline);
+  return Number.isFinite(earliest) ? earliest : null;
+}
 
 /**
  * Generates a cryptographically uniform session ID matching `^[a-zA-Z0-9_-]{20,64}$`.
@@ -94,7 +122,8 @@ export function generateTableSessionId(): string {
 
 /**
  * Pure server-record evaluator checking UID binding, table/QR binding,
- * monotonic table epoch, active status, and 6-hour maximum visit lifetime.
+ * monotonic table epoch, active status, 6-hour maximum visit lifetime,
+ * and 10-minute post-payment inactivity expiry.
  */
 export function evaluateTableSessionValidity(
   input: TableSessionEvaluationInput
@@ -173,14 +202,24 @@ export function evaluateTableSessionValidity(
     };
   }
 
-  if (typeof s.createdAtMs === 'number' && Number.isFinite(s.createdAtMs)) {
-    if (input.nowMs - s.createdAtMs >= TABLE_SESSION_TTL_MS) {
-      return {
-        valid: false,
-        reason: 'expired',
-        message: EXPIRED_TABLE_SESSION_MESSAGE,
-      };
-    }
+  const createdAtMs =
+    typeof s.createdAtMs === 'number' && Number.isFinite(s.createdAtMs) ? s.createdAtMs : null;
+  if (createdAtMs !== null && input.nowMs - createdAtMs >= TABLE_SESSION_TTL_MS) {
+    return {
+      valid: false,
+      reason: 'expired',
+      message: EXPIRED_TABLE_SESSION_MESSAGE,
+    };
+  }
+
+  const lastPaidAtMs =
+    typeof s.lastPaidAtMs === 'number' && Number.isFinite(s.lastPaidAtMs) ? s.lastPaidAtMs : null;
+  if (lastPaidAtMs !== null && input.nowMs - lastPaidAtMs >= POST_PAYMENT_SESSION_TIMEOUT_MS) {
+    return {
+      valid: false,
+      reason: 'payment_inactivity_expired',
+      message: EXPIRED_TABLE_SESSION_MESSAGE,
+    };
   }
 
   return {
@@ -188,6 +227,9 @@ export function evaluateTableSessionValidity(
     sessionId: input.expectedSessionId,
     tableId: input.expectedTableId,
     epoch: safeEpoch,
+    createdAtMs,
+    lastPaidAtMs,
+    expiresAtMs: computeTableSessionExpiresAtMs({ createdAtMs, lastPaidAtMs }),
   };
 }
 
@@ -241,6 +283,7 @@ export async function createServerTableSession(params: {
     status: 'active',
     createdAt: serverTimestamp(),
     closedAt: null,
+    lastPaidAt: null,
   });
 
   return { sessionId, epoch };
@@ -299,6 +342,8 @@ export async function verifyActiveTableSessionFromServer(params: {
     const data = sessionSnap.data();
     const createdAtMs =
       toDate(data.createdAt as Timestamp | null)?.getTime() ?? null;
+    const lastPaidAtMs =
+      toDate(data.lastPaidAt as Timestamp | null)?.getTime() ?? null;
 
     return evaluateTableSessionValidity({
       sessionExists: true,
@@ -310,6 +355,7 @@ export async function verifyActiveTableSessionFromServer(params: {
         epoch: data.epoch,
         status: data.status,
         createdAtMs,
+        lastPaidAtMs,
       },
       expectedSessionId: params.sessionId,
       expectedTableId: params.tableId,
@@ -328,6 +374,122 @@ export async function verifyActiveTableSessionFromServer(params: {
     }
     throw err;
   }
+}
+
+/**
+ * Starts or restarts the server-enforced 10-minute post-payment inactivity countdown
+ * on active, non-expired table sessions when an order is marked paid.
+ * Never revives closed, stale-epoch, or already-expired sessions, and handles
+ * duplicate/delayed payment calls safely inside a per-session transaction.
+ */
+export async function recordPaymentActivityOnTableSessions(
+  sessionIds: Iterable<string>,
+  nowMs: number
+): Promise<{ updatedSessionIds: string[]; firstPaidSessionIds: string[] }> {
+  if (!isFirebaseConfigured || !db) {
+    return { updatedSessionIds: [], firstPaidSessionIds: [] };
+  }
+
+  const uniqueIds = Array.from(
+    new Set(Array.from(sessionIds).filter((sid) => isValidTableSessionId(sid)))
+  );
+  if (uniqueIds.length === 0) {
+    return { updatedSessionIds: [], firstPaidSessionIds: [] };
+  }
+
+  const updatedSessionIds: string[] = [];
+  const firstPaidSessionIds: string[] = [];
+
+  await Promise.all(
+    uniqueIds.map(async (sessionId) => {
+      try {
+        const result = await runTransaction(db, async (tx) => {
+          const sessionRef = doc(db, 'tableSessions', sessionId);
+          const sessionSnap = await tx.get(sessionRef);
+          if (!sessionSnap.exists()) {
+            return { updated: false, wasFirstPayment: false };
+          }
+          const data = sessionSnap.data();
+          if (data?.status !== 'active' || data?.closedAt != null) {
+            return { updated: false, wasFirstPayment: false };
+          }
+
+          const tableId = String(data.tableId || '');
+          if (!isValidTableNumberStr(tableId)) {
+            return { updated: false, wasFirstPayment: false };
+          }
+
+          const stateSnap = await tx.get(doc(db, 'tableStates', tableId));
+          const currentEpoch = stateSnap.exists()
+            ? Math.max(1, Number(stateSnap.data()?.epoch || 1))
+            : 1;
+          if (Number(data.epoch || 0) !== currentEpoch) {
+            return { updated: false, wasFirstPayment: false };
+          }
+
+          const createdAtMs = toDate(data.createdAt as Timestamp | null)?.getTime() ?? null;
+          if (createdAtMs !== null && nowMs - createdAtMs >= TABLE_SESSION_TTL_MS) {
+            return { updated: false, wasFirstPayment: false };
+          }
+
+          const lastPaidAtMs = toDate(data.lastPaidAt as Timestamp | null)?.getTime() ?? null;
+          if (
+            lastPaidAtMs !== null &&
+            nowMs - lastPaidAtMs >= POST_PAYMENT_SESSION_TIMEOUT_MS
+          ) {
+            return { updated: false, wasFirstPayment: false };
+          }
+
+          tx.update(sessionRef, {
+            lastPaidAt: serverTimestamp(),
+          });
+          return { updated: true, wasFirstPayment: lastPaidAtMs === null };
+        });
+
+        if (result.updated) {
+          updatedSessionIds.push(sessionId);
+          if (result.wasFirstPayment) {
+            firstPaidSessionIds.push(sessionId);
+          }
+        }
+      } catch {
+        // Non-blocking: order payment already committed; expired or closed sessions cannot be revived
+      }
+    })
+  );
+
+  return { updatedSessionIds, firstPaidSessionIds };
+}
+
+/**
+ * Reverts `lastPaidAt` back to `null` only if the undone payment was the sole payment
+ * recorded for that still-active session (owner accidental click within 10s undo window).
+ */
+export async function revertPaymentActivityOnTableSessions(
+  sessionIds: Iterable<string>
+): Promise<void> {
+  if (!isFirebaseConfigured || !db) return;
+
+  const uniqueIds = Array.from(
+    new Set(Array.from(sessionIds).filter((sid) => isValidTableSessionId(sid)))
+  );
+  if (uniqueIds.length === 0) return;
+
+  await Promise.all(
+    uniqueIds.map(async (sessionId) => {
+      try {
+        const ref = doc(db, 'tableSessions', sessionId);
+        const snap = await getDocFromServer(ref);
+        if (snap.exists() && snap.data()?.status === 'active' && snap.data()?.lastPaidAt != null) {
+          await updateDoc(ref, {
+            lastPaidAt: null,
+          });
+        }
+      } catch {
+        // Non-blocking if session already expired or closed
+      }
+    })
+  );
 }
 
 /**
