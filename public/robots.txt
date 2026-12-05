@@ -1,0 +1,4 @@
+User-agent: *
+Disallow: /staff
+Disallow: /kitchen
+Sitemap: https://ais-pre-lsomxfc3mwnjxyh4aj7or6-39627013599.asia-northeast1.run.app/sitemap.xml

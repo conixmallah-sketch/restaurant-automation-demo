@@ -1,0 +1,6 @@
+{
+  "name": "TableOrder",
+  "description": "Calm, monochrome QR-based restaurant ordering, kitchen display, and owner management system.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

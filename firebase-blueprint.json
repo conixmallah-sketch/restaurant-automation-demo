@@ -1,0 +1,303 @@
+{
+  "entities": {
+    "StaffMember": {
+      "title": "StaffMember",
+      "description": "Authorized restaurant staff role record keyed by Firebase Auth UID.",
+      "type": "object",
+      "properties": {
+        "role": {
+          "type": "string",
+          "enum": ["owner", "kitchen"],
+          "description": "Access role assigned to the staff member."
+        }
+      },
+      "required": ["role"]
+    },
+    "MenuItem": {
+      "title": "MenuItem",
+      "description": "A restaurant menu dish managed by the owner.",
+      "type": "object",
+      "properties": {
+        "name": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "category": { "type": "string", "minLength": 1, "maxLength": 50 },
+        "price": { "type": "number" },
+        "description": { "type": "string", "maxLength": 400 },
+        "isVeg": { "type": "boolean" },
+        "spice": { "type": "string", "enum": ["none", "mild", "medium", "hot"] },
+        "bestseller": { "type": "boolean" },
+        "prepTime": { "type": "integer" },
+        "imageUrl": { "type": "string", "maxLength": 2000 },
+        "imageData": { "type": "string", "maxLength": 120000 },
+        "available": { "type": "boolean" }
+      },
+      "required": [
+        "name",
+        "category",
+        "price",
+        "description",
+        "isVeg",
+        "spice",
+        "bestseller",
+        "prepTime",
+        "imageUrl",
+        "available"
+      ]
+    },
+    "Order": {
+      "title": "Order",
+      "description": "Confidential customer & owner table order containing item IDs, quantities, payment status, and coupon input (inaccessible to kitchen staff).",
+      "type": "object",
+      "properties": {
+        "tableId": { "type": "string", "minLength": 1, "maxLength": 2, "pattern": "^([1-9]|[1-4][0-9]|50)$" },
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "items": { "type": "array" },
+        "note": { "type": "string", "maxLength": 300 },
+        "status": { "type": "string", "enum": ["new", "preparing", "ready", "served", "paid"] },
+        "payMethod": { "type": "string", "enum": ["", "cash", "counter"] },
+        "billRequested": { "type": "boolean" },
+        "couponCode": { "type": "string", "maxLength": 32 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "paidAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "tableId",
+        "uid",
+        "items",
+        "note",
+        "status",
+        "payMethod",
+        "billRequested",
+        "couponCode",
+        "createdAt"
+      ]
+    },
+    "KitchenOrder": {
+      "title": "KitchenOrder",
+      "description": "Price-free, payment-free, PII-free kitchen ticket projection synchronized 1:1 with Order.",
+      "type": "object",
+      "properties": {
+        "orderId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_-]+$" },
+        "tableId": { "type": "string", "minLength": 1, "maxLength": 2, "pattern": "^([1-9]|[1-4][0-9]|50)$" },
+        "items": { "type": "array" },
+        "note": { "type": "string", "maxLength": 300 },
+        "status": { "type": "string", "enum": ["new", "preparing", "ready", "served", "paid"] },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["orderId", "tableId", "items", "note", "status", "createdAt"]
+    },
+    "WaiterCall": {
+      "title": "WaiterCall",
+      "description": "A guest request for table assistance.",
+      "type": "object",
+      "properties": {
+        "tableId": { "type": "string", "minLength": 1, "maxLength": 2, "pattern": "^([1-9]|[1-4][0-9]|50)$" },
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "done": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["tableId", "uid", "done", "createdAt"]
+    },
+    "PublicReview": {
+      "title": "PublicReview",
+      "description": "Publicly readable guest review without customer uid or couponCode.",
+      "type": "object",
+      "properties": {
+        "orderId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_-]+$" },
+        "tableId": { "type": "string", "minLength": 1, "maxLength": 2, "pattern": "^([1-9]|[1-4][0-9]|50)$" },
+        "rating": { "type": "integer" },
+        "tags": { "type": "array" },
+        "comment": { "type": "string", "maxLength": 300 },
+        "hidden": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["orderId", "tableId", "rating", "tags", "comment", "hidden", "createdAt"]
+    },
+    "ReviewReward": {
+      "title": "ReviewReward",
+      "description": "Private reward coupon and customer UID restricted to the authoring customer and owner.",
+      "type": "object",
+      "properties": {
+        "orderId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_-]+$" },
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "tableId": { "type": "string", "minLength": 1, "maxLength": 2, "pattern": "^([1-9]|[1-4][0-9]|50)$" },
+        "couponCode": { "type": "string", "minLength": 4, "maxLength": 24 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["orderId", "uid", "tableId", "couponCode", "createdAt"]
+    },
+    "PublicSettings": {
+      "title": "PublicSettings",
+      "description": "Public restaurant branding and floor configuration (settings/public).",
+      "type": "object",
+      "properties": {
+        "name": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "tagline": { "type": "string", "maxLength": 160 },
+        "logoDataUrl": { "type": "string", "maxLength": 150000 },
+        "mapsLink": { "type": "string", "maxLength": 500 },
+        "reviewLink": { "type": "string", "maxLength": 500 },
+        "phone": { "type": "string", "maxLength": 30 },
+        "numberOfTables": { "type": "integer" },
+        "prepTime": { "type": "integer" },
+        "offerText": { "type": "string", "maxLength": 240 }
+      },
+      "required": [
+        "name",
+        "tagline",
+        "logoDataUrl",
+        "mapsLink",
+        "reviewLink",
+        "phone",
+        "numberOfTables",
+        "prepTime",
+        "offerText"
+      ]
+    },
+    "GuestWifiSettings": {
+      "title": "GuestWifiSettings",
+      "description": "Guest WiFi credentials (settings/guestWifi), readable only by owner or signed-in guests with an active unpaid order.",
+      "type": "object",
+      "properties": {
+        "wifiName": { "type": "string", "maxLength": 80 },
+        "wifiPass": { "type": "string", "maxLength": 80 }
+      },
+      "required": ["wifiName", "wifiPass"]
+    },
+    "OpsSettings": {
+      "title": "OpsSettings",
+      "description": "Owner-only operational settings such as history retention policy (settings/ops).",
+      "type": "object",
+      "properties": {
+        "retentionDays": { "type": "integer", "enum": [7, 15, 30] }
+      },
+      "required": ["retentionDays"]
+    },
+    "WifiGrant": {
+      "title": "WifiGrant",
+      "description": "Per-guest entitlement linking an authenticated guest UID to their active unpaid order.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "orderId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_-]+$" },
+        "tableId": { "type": "string", "minLength": 1, "maxLength": 2, "pattern": "^([1-9]|[1-4][0-9]|50)$" },
+        "grantedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "orderId", "tableId", "grantedAt"]
+    },
+    "DailyStats": {
+      "title": "DailyStats",
+      "description": "Permanent daily sales summary keyed by local YYYY-MM-DD date.",
+      "type": "object",
+      "properties": {
+        "date": { "type": "string", "minLength": 10, "maxLength": 10, "pattern": "^\\d{4}-\\d{2}-\\d{2}$" },
+        "ordersCount": { "type": "integer" },
+        "totalSales": { "type": "number" },
+        "cashTotal": { "type": "number" },
+        "counterTotal": { "type": "number" },
+        "itemCounts": { "type": "object" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "date",
+        "ordersCount",
+        "totalSales",
+        "cashTotal",
+        "counterTotal",
+        "itemCounts",
+        "updatedAt"
+      ]
+    },
+    "OwnerAuditLog": {
+      "title": "OwnerAuditLog",
+      "description": "Immutable, non-sensitive owner action audit record.",
+      "type": "object",
+      "properties": {
+        "action": { "type": "string" },
+        "actorUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "targetId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "summary": { "type": "string", "maxLength": 240 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["action", "actorUid", "targetId", "summary", "createdAt"]
+    },
+    "TableMapping": {
+      "title": "TableMapping",
+      "description": "Persistent 1:1 mapping from sequential table number (1..50) to unique random 7-char alphanumeric QR code (owner-only).",
+      "type": "object",
+      "properties": {
+        "tableId": { "type": "string", "minLength": 1, "maxLength": 2, "pattern": "^([1-9]|[1-4][0-9]|50)$" },
+        "tableNumber": { "type": "integer" },
+        "code": { "type": "string", "minLength": 7, "maxLength": 7, "pattern": "^[a-z0-9]{7}$" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["tableId", "tableNumber", "code", "createdAt", "updatedAt"]
+    },
+    "TableCode": {
+      "title": "TableCode",
+      "description": "Code-keyed lookup document mapping a random 7-char alphanumeric code to its internal table number (get-only by exact code; list and writes owner-only).",
+      "type": "object",
+      "properties": {
+        "code": { "type": "string", "minLength": 7, "maxLength": 7, "pattern": "^[a-z0-9]{7}$" },
+        "tableNumber": { "type": "integer" },
+        "tableId": { "type": "string", "minLength": 1, "maxLength": 2, "pattern": "^([1-9]|[1-4][0-9]|50)$" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["code", "tableNumber", "tableId", "createdAt", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/staff/{uid}": {
+      "schema": { "$ref": "#/entities/StaffMember" },
+      "description": "Staff role lookup documents; readable only by self, writable only via Firebase Console."
+    },
+    "/menu/{menuId}": {
+      "schema": { "$ref": "#/entities/MenuItem" },
+      "description": "Public restaurant menu catalog; owner-only full writes, kitchen can toggle available."
+    },
+    "/orders/{orderId}": {
+      "schema": { "$ref": "#/entities/Order" },
+      "description": "Customer and owner table orders; inaccessible to kitchen staff."
+    },
+    "/kitchenOrders/{orderId}": {
+      "schema": { "$ref": "#/entities/KitchenOrder" },
+      "description": "Price-free, payment-free, PII-free kitchen order projection."
+    },
+    "/calls/{callId}": {
+      "schema": { "$ref": "#/entities/WaiterCall" },
+      "description": "Guest waiter call requests."
+    },
+    "/reviews/{orderId}": {
+      "schema": { "$ref": "#/entities/PublicReview" },
+      "description": "Public guest reviews without uid or couponCode."
+    },
+    "/reviewRewards/{orderId}": {
+      "schema": { "$ref": "#/entities/ReviewReward" },
+      "description": "Private reward coupon codes restricted to authoring customer and owner."
+    },
+    "/settings/{settingId}": {
+      "schema": { "$ref": "#/entities/PublicSettings" },
+      "description": "Split configuration docs: settings/public (public), settings/guestWifi (owner or active dining guest), settings/ops (owner-only), legacy settings/main (owner read-only)."
+    },
+    "/wifiGrants/{uid}": {
+      "schema": { "$ref": "#/entities/WifiGrant" },
+      "description": "Active dining WiFi entitlement proof linked to an unpaid order."
+    },
+    "/dailyStats/{dateKey}": {
+      "schema": { "$ref": "#/entities/DailyStats" },
+      "description": "Permanent daily sales summaries; owner-only read and write, never deleted."
+    },
+    "/auditLogs/{logId}": {
+      "schema": { "$ref": "#/entities/OwnerAuditLog" },
+      "description": "Immutable owner operational audit log; owner-only create and read."
+    },
+    "/tableMappings/{tableId}": {
+      "schema": { "$ref": "#/entities/TableMapping" },
+      "description": "Persistent owner-managed mapping from table number (1..50) to unique 7-char random code."
+    },
+    "/tableCodes/{code}": {
+      "schema": { "$ref": "#/entities/TableCode" },
+      "description": "Single-document lookup from random 7-char code to table number; list & writes restricted to owner."
+    }
+  }
+}

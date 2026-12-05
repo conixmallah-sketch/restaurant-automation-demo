@@ -1,0 +1,760 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // --- Global Helpers ---
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidTableId(tableId) {
+      return tableId is string && tableId.size() >= 1 && tableId.size() <= 16 && tableId.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidTableNumberId(tableId) {
+      return tableId is string && tableId.size() >= 1 && tableId.size() <= 2 && tableId.matches('^([1-9]|[1-4][0-9]|50)$');
+    }
+
+    function isActiveConfiguredTableId(tableId) {
+      return isValidTableNumberId(tableId)
+        && (
+          !exists(/databases/$(database)/documents/settings/public) ||
+          int(tableId) <= get(/databases/$(database)/documents/settings/public).data.numberOfTables
+        );
+    }
+
+    function isValidTableCode(code) {
+      return code is string && code.size() == 7 && code.matches('^[a-z0-9]{7}$');
+    }
+
+    function isValidDateKey(id) {
+      return id is string && id.size() == 10 && id.matches('^\\d{4}-\\d{2}-\\d{2}$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function staffPath() {
+      return /databases/$(database)/documents/staff/$(request.auth.uid);
+    }
+
+    function isStaff() {
+      return isSignedIn()
+        && exists(staffPath())
+        && get(staffPath()).data.role in ['owner', 'kitchen'];
+    }
+
+    function isOwner() {
+      return isSignedIn()
+        && exists(staffPath())
+        && get(staffPath()).data.role == 'owner';
+    }
+
+    function isKitchen() {
+      return isSignedIn()
+        && exists(staffPath())
+        && get(staffPath()).data.role == 'kitchen';
+    }
+
+    function isValidHttpsOrEmpty(val, maxLen) {
+      return val is string && val.size() <= maxLen && (val == '' || val.matches('^https://.*'));
+    }
+
+    function hasActiveWifiGrant() {
+      return isSignedIn()
+        && exists(/databases/$(database)/documents/wifiGrants/$(request.auth.uid))
+        && get(/databases/$(database)/documents/wifiGrants/$(request.auth.uid)).data.orderId is string
+        && exists(/databases/$(database)/documents/orders/$(get(/databases/$(database)/documents/wifiGrants/$(request.auth.uid)).data.orderId))
+        && get(/databases/$(database)/documents/orders/$(get(/databases/$(database)/documents/wifiGrants/$(request.auth.uid)).data.orderId)).data.uid == request.auth.uid
+        && get(/databases/$(database)/documents/orders/$(get(/databases/$(database)/documents/wifiGrants/$(request.auth.uid)).data.orderId)).data.status != 'paid';
+    }
+
+    // --- Validation Blueprints ---
+    function isValidMenu(data) {
+      return data.keys().hasAll([
+          'name', 'category', 'price', 'description', 'isVeg',
+          'spice', 'bestseller', 'prepTime', 'imageUrl', 'available'
+        ])
+        && data.keys().hasOnly([
+          'name', 'category', 'price', 'description', 'isVeg',
+          'spice', 'bestseller', 'prepTime', 'imageUrl', 'imageData', 'available'
+        ])
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 100
+        && data.category is string && data.category.size() >= 1 && data.category.size() <= 50
+        && (data.price is int || data.price is float) && data.price >= 0 && data.price <= 100000
+        && data.description is string && data.description.size() <= 400
+        && data.isVeg is bool
+        && data.spice is string && data.spice in ['none', 'mild', 'medium', 'hot']
+        && data.bestseller is bool
+        && data.prepTime is int && data.prepTime >= 1 && data.prepTime <= 180
+        && isValidHttpsOrEmpty(data.imageUrl, 2000)
+        && (
+          !('imageData' in data) ||
+          (
+            data.imageData is string &&
+            data.imageData.size() <= 120000 &&
+            (
+              data.imageData == '' ||
+              data.imageData.matches('^data:image/(webp|jpeg);base64,.*')
+            )
+          )
+        )
+        && data.available is bool;
+    }
+
+    function isValidPublicSettings(data) {
+      return data.keys().hasAll([
+          'name', 'tagline', 'logoDataUrl', 'mapsLink', 'reviewLink',
+          'phone', 'numberOfTables', 'prepTime', 'offerText'
+        ])
+        && data.keys().hasOnly([
+          'name', 'tagline', 'logoDataUrl', 'mapsLink', 'reviewLink',
+          'phone', 'numberOfTables', 'prepTime', 'offerText'
+        ])
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 100
+        && data.tagline is string && data.tagline.size() <= 160
+        && data.logoDataUrl is string && data.logoDataUrl.size() <= 150000
+        && (
+          data.logoDataUrl == '' ||
+          data.logoDataUrl.matches('^https://.*') ||
+          data.logoDataUrl.matches('^data:image/(png|jpeg|jpg|webp);base64,.*')
+        )
+        && isValidHttpsOrEmpty(data.mapsLink, 500)
+        && isValidHttpsOrEmpty(data.reviewLink, 500)
+        && data.phone is string && data.phone.size() <= 30
+        && data.numberOfTables is int && data.numberOfTables >= 1 && data.numberOfTables <= 50
+        && data.prepTime is int && data.prepTime >= 1 && data.prepTime <= 180
+        && data.offerText is string && data.offerText.size() <= 240;
+    }
+
+    function isValidGuestWifiSettings(data) {
+      return data.keys().hasAll(['wifiName', 'wifiPass'])
+        && data.keys().hasOnly(['wifiName', 'wifiPass'])
+        && data.wifiName is string && data.wifiName.size() <= 80
+        && data.wifiPass is string && data.wifiPass.size() <= 80;
+    }
+
+    function isValidOpsSettings(data) {
+      return data.keys().hasAll(['retentionDays'])
+        && data.keys().hasOnly(['retentionDays'])
+        && data.retentionDays is int && data.retentionDays in [7, 15, 30];
+    }
+
+    function isValidTableMapping(data) {
+      return data.keys().hasAll(['tableId', 'tableNumber', 'code', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['tableId', 'tableNumber', 'code', 'createdAt', 'updatedAt'])
+        && isValidTableNumberId(data.tableId)
+        && data.tableNumber is int && data.tableNumber >= 1 && data.tableNumber <= 50
+        && data.tableId == string(data.tableNumber)
+        && isValidTableCode(data.code)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidTableCodeDoc(data) {
+      return data.keys().hasAll(['code', 'tableNumber', 'tableId', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['code', 'tableNumber', 'tableId', 'createdAt', 'updatedAt'])
+        && isValidTableCode(data.code)
+        && data.tableNumber is int && data.tableNumber >= 1 && data.tableNumber <= 50
+        && isValidTableNumberId(data.tableId)
+        && data.tableId == string(data.tableNumber)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidWifiGrant(data) {
+      return data.keys().hasAll(['uid', 'orderId', 'tableId', 'grantedAt'])
+        && data.keys().hasOnly(['uid', 'orderId', 'tableId', 'grantedAt'])
+        && data.uid is string && data.uid.size() >= 1 && data.uid.size() <= 128
+        && isValidId(data.orderId)
+        && isValidTableId(data.tableId)
+        && data.grantedAt is timestamp;
+    }
+
+    function isValidOrder(data) {
+      return data.keys().hasAll([
+          'tableId', 'uid', 'items', 'note', 'status',
+          'payMethod', 'billRequested', 'couponCode', 'createdAt', 'paidAt'
+        ])
+        && data.keys().hasOnly([
+          'tableId', 'uid', 'items', 'note', 'status',
+          'payMethod', 'billRequested', 'couponCode', 'createdAt', 'paidAt'
+        ])
+        && isValidTableId(data.tableId)
+        && data.uid is string && data.uid.size() >= 1 && data.uid.size() <= 128
+        && data.items is list && data.items.size() >= 1 && data.items.size() <= 30
+        && data.items[0] is map
+        && data.items[0].keys().hasAll(['id', 'qty'])
+        && data.items[0].keys().hasOnly(['id', 'qty'])
+        && data.items[0].id is string && data.items[0].id.size() >= 1 && data.items[0].id.size() <= 128
+        && data.items[0].qty is int && data.items[0].qty >= 1 && data.items[0].qty <= 20
+        && data.note is string && data.note.size() <= 300
+        && data.status is string && data.status in ['new', 'preparing', 'ready', 'served', 'paid']
+        && data.payMethod is string && data.payMethod in ['', 'cash', 'counter']
+        && data.billRequested is bool
+        && data.couponCode is string && data.couponCode.size() <= 32
+        && data.createdAt is timestamp
+        && (data.paidAt == null || data.paidAt is timestamp);
+    }
+
+    function isValidKitchenOrder(data) {
+      return data.keys().hasAll(['orderId', 'tableId', 'items', 'note', 'status', 'createdAt'])
+        && data.keys().hasOnly(['orderId', 'tableId', 'items', 'note', 'status', 'createdAt'])
+        && isValidId(data.orderId)
+        && isValidTableId(data.tableId)
+        && data.items is list && data.items.size() >= 1 && data.items.size() <= 30
+        && data.items[0] is map
+        && data.items[0].keys().hasAll(['id', 'qty'])
+        && data.items[0].keys().hasOnly(['id', 'qty'])
+        && data.items[0].id is string && data.items[0].id.size() >= 1 && data.items[0].id.size() <= 128
+        && data.items[0].qty is int && data.items[0].qty >= 1 && data.items[0].qty <= 20
+        && data.note is string && data.note.size() <= 300
+        && data.status is string && data.status in ['new', 'preparing', 'ready', 'served', 'paid']
+        && data.createdAt is timestamp;
+    }
+
+    function isValidCall(data) {
+      return data.keys().hasAll(['tableId', 'uid', 'done', 'createdAt'])
+        && data.keys().hasOnly(['tableId', 'uid', 'done', 'createdAt'])
+        && isValidTableId(data.tableId)
+        && data.uid is string && data.uid.size() >= 1 && data.uid.size() <= 128
+        && data.done is bool
+        && data.createdAt is timestamp;
+    }
+
+    function isValidPublicReview(data) {
+      return data.keys().hasAll([
+          'orderId', 'tableId', 'rating', 'tags',
+          'comment', 'hidden', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'orderId', 'tableId', 'rating', 'tags',
+          'comment', 'hidden', 'createdAt'
+        ])
+        && isValidId(data.orderId)
+        && isValidTableId(data.tableId)
+        && data.rating is int && data.rating >= 1 && data.rating <= 5
+        && data.tags is list && data.tags.size() <= 5
+        && (data.tags.size() == 0 || (data.tags[0] is string && data.tags[0].size() <= 40))
+        && data.comment is string && data.comment.size() <= 300
+        && data.hidden is bool
+        && data.createdAt is timestamp;
+    }
+
+    function isValidLegacyReview(data) {
+      return data.keys().hasAll([
+          'orderId', 'uid', 'tableId', 'rating', 'tags',
+          'comment', 'couponCode', 'hidden', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'orderId', 'uid', 'tableId', 'rating', 'tags',
+          'comment', 'couponCode', 'hidden', 'createdAt'
+        ])
+        && isValidId(data.orderId)
+        && data.uid is string && data.uid.size() >= 1 && data.uid.size() <= 128
+        && isValidTableId(data.tableId)
+        && data.rating is int && data.rating >= 1 && data.rating <= 5
+        && data.tags is list && data.tags.size() <= 5
+        && (data.tags.size() == 0 || (data.tags[0] is string && data.tags[0].size() <= 40))
+        && data.comment is string && data.comment.size() <= 300
+        && data.couponCode is string && data.couponCode.size() >= 4 && data.couponCode.size() <= 24
+        && data.hidden is bool
+        && data.createdAt is timestamp;
+    }
+
+    function isValidReviewReward(data) {
+      return data.keys().hasAll(['orderId', 'uid', 'tableId', 'couponCode', 'createdAt'])
+        && data.keys().hasOnly(['orderId', 'uid', 'tableId', 'couponCode', 'createdAt'])
+        && isValidId(data.orderId)
+        && data.uid is string && data.uid.size() >= 1 && data.uid.size() <= 128
+        && isValidTableId(data.tableId)
+        && data.couponCode is string && data.couponCode.size() >= 4 && data.couponCode.size() <= 24
+        && data.createdAt is timestamp;
+    }
+
+    function isValidDailyStats(data) {
+      return data.keys().hasAll([
+          'date', 'ordersCount', 'totalSales', 'cashTotal', 'counterTotal', 'itemCounts', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'date', 'ordersCount', 'totalSales', 'cashTotal', 'counterTotal', 'itemCounts', 'updatedAt'
+        ])
+        && isValidDateKey(data.date)
+        && data.ordersCount is int && data.ordersCount >= 0 && data.ordersCount <= 100000
+        && (data.totalSales is int || data.totalSales is float) && data.totalSales >= 0 && data.totalSales <= 100000000
+        && (data.cashTotal is int || data.cashTotal is float) && data.cashTotal >= 0 && data.cashTotal <= 100000000
+        && (data.counterTotal is int || data.counterTotal is float) && data.counterTotal >= 0 && data.counterTotal <= 100000000
+        && data.itemCounts is map && data.itemCounts.size() <= 500
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidAuditLog(data) {
+      return data.keys().hasAll(['action', 'actorUid', 'targetId', 'summary', 'createdAt'])
+        && data.keys().hasOnly(['action', 'actorUid', 'targetId', 'summary', 'createdAt'])
+        && data.action is string && data.action in [
+          'payment_received', 'payment_undone', 'table_cleared',
+          'order_status_updated', 'order_deleted',
+          'menu_item_created', 'menu_item_updated', 'menu_item_deleted',
+          'menu_availability_toggled', 'menu_demo_seeded',
+          'review_visibility_changed', 'review_deleted',
+          'settings_updated', 'cleanup_completed', 'data_migrated',
+          'table_codes_generated', 'table_code_regenerated', 'web_data_reset'
+        ]
+        && data.actorUid is string && data.actorUid.size() >= 1 && data.actorUid.size() <= 128
+        && data.targetId is string && data.targetId.size() >= 1 && data.targetId.size() <= 128
+        && data.summary is string && data.summary.size() <= 240
+        && data.createdAt is timestamp;
+    }
+
+    // --- Collection Rules ---
+
+    // Connection test probe
+    match /test/{docId} {
+      allow get: if docId == 'connection';
+      allow list, write: if false;
+    }
+
+    // Staff roles: read only own document; no client writes
+    match /staff/{uid} {
+      allow get: if isSignedIn() && request.auth.uid == uid;
+      allow list, create, update, delete: if false;
+    }
+
+    // Menu catalog: public read; owner full write; kitchen can toggle available only
+    match /menu/{menuId} {
+      allow get: if isValidId(menuId);
+      allow list: if true;
+      allow create: if isSignedIn() && isValidId(menuId) && isValidMenu(incoming()) && isOwner();
+      allow update: if isSignedIn()
+        && isValidId(menuId)
+        && isValidMenu(incoming())
+        && (
+          (isKitchen() && incoming().diff(existing()).affectedKeys().hasOnly(['available'])) ||
+          (
+            isOwner() &&
+            (
+              incoming().diff(existing()).affectedKeys().hasOnly(['available']) ||
+              incoming().diff(existing()).affectedKeys().hasOnly([
+                'name', 'category', 'price', 'description', 'isVeg',
+                'spice', 'bestseller', 'prepTime', 'imageUrl', 'imageData', 'available'
+              ])
+            )
+          )
+        );
+      allow delete: if isSignedIn() && isValidId(menuId) && isOwner();
+    }
+
+    // Split restaurant settings:
+    // - settings/public: public single-doc read; owner write (max 50 tables)
+    // - settings/guestWifi: owner OR guest with active unpaid order entitlement; owner write
+    // - settings/ops: owner-only read & write
+    // - settings/main: preserved legacy read-only for owner migration; blocked for everyone else
+    match /settings/{settingId} {
+      allow get: if (settingId == 'public')
+        || (settingId == 'guestWifi' && isSignedIn() && (isOwner() || hasActiveWifiGrant()))
+        || (settingId == 'ops' && isSignedIn() && isOwner())
+        || (settingId == 'main' && isSignedIn() && isOwner());
+      allow list: if isSignedIn() && isOwner();
+      allow create: if isSignedIn() && isOwner() && (
+        (settingId == 'public' && isValidPublicSettings(incoming())) ||
+        (settingId == 'guestWifi' && isValidGuestWifiSettings(incoming())) ||
+        (settingId == 'ops' && isValidOpsSettings(incoming()))
+      );
+      allow update: if isSignedIn() && isOwner() && (
+        (
+          settingId == 'public' &&
+          isValidPublicSettings(incoming()) &&
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'name', 'tagline', 'logoDataUrl', 'mapsLink', 'reviewLink',
+            'phone', 'numberOfTables', 'prepTime', 'offerText'
+          ])
+        ) ||
+        (
+          settingId == 'guestWifi' &&
+          isValidGuestWifiSettings(incoming()) &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['wifiName', 'wifiPass'])
+        ) ||
+        (
+          settingId == 'ops' &&
+          isValidOpsSettings(incoming()) &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['retentionDays'])
+        )
+      );
+      allow delete: if false;
+    }
+
+    // Persistent 1:1 mapping from table number (1..50) to unique random 7-char code: owner-only
+    match /tableMappings/{tableId} {
+      allow get: if isSignedIn() && isValidTableNumberId(tableId) && isOwner();
+      allow list: if isSignedIn() && isOwner();
+      allow create: if isSignedIn()
+        && isValidTableNumberId(tableId)
+        && isOwner()
+        && isValidTableMapping(incoming())
+        && incoming().tableId == tableId
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && existsAfter(/databases/$(database)/documents/tableCodes/$(incoming().code))
+        && getAfter(/databases/$(database)/documents/tableCodes/$(incoming().code)).data.code == incoming().code
+        && getAfter(/databases/$(database)/documents/tableCodes/$(incoming().code)).data.tableId == tableId
+        && getAfter(/databases/$(database)/documents/tableCodes/$(incoming().code)).data.tableNumber == incoming().tableNumber;
+      allow update: if isSignedIn()
+        && isValidTableNumberId(tableId)
+        && isOwner()
+        && isValidTableMapping(incoming())
+        && incoming().tableId == existing().tableId
+        && incoming().tableNumber == existing().tableNumber
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['code', 'updatedAt'])
+        && existsAfter(/databases/$(database)/documents/tableCodes/$(incoming().code))
+        && getAfter(/databases/$(database)/documents/tableCodes/$(incoming().code)).data.code == incoming().code
+        && getAfter(/databases/$(database)/documents/tableCodes/$(incoming().code)).data.tableId == tableId
+        && getAfter(/databases/$(database)/documents/tableCodes/$(incoming().code)).data.tableNumber == incoming().tableNumber
+        && (
+          !isValidTableCode(existing().code) ||
+          incoming().code == existing().code ||
+          !existsAfter(/databases/$(database)/documents/tableCodes/$(existing().code))
+        );
+      allow delete: if isSignedIn()
+        && isValidTableNumberId(tableId)
+        && isOwner()
+        && (
+          !isValidTableCode(existing().code) ||
+          !existsAfter(/databases/$(database)/documents/tableCodes/$(existing().code))
+        );
+    }
+
+    // Single-document lookup from random 7-char code to internal table number; list & writes owner-only
+    match /tableCodes/{code} {
+      allow get: if isValidTableCode(code);
+      allow list: if isSignedIn() && isOwner();
+      allow create: if isSignedIn()
+        && isValidTableCode(code)
+        && isOwner()
+        && isValidTableCodeDoc(incoming())
+        && incoming().code == code
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && existsAfter(/databases/$(database)/documents/tableMappings/$(incoming().tableId))
+        && getAfter(/databases/$(database)/documents/tableMappings/$(incoming().tableId)).data.code == code
+        && getAfter(/databases/$(database)/documents/tableMappings/$(incoming().tableId)).data.tableId == incoming().tableId
+        && getAfter(/databases/$(database)/documents/tableMappings/$(incoming().tableId)).data.tableNumber == incoming().tableNumber;
+      allow update: if false;
+      allow delete: if isSignedIn()
+        && isValidTableCode(code)
+        && isOwner()
+        && (
+          !existsAfter(/databases/$(database)/documents/tableMappings/$(existing().tableId)) ||
+          getAfter(/databases/$(database)/documents/tableMappings/$(existing().tableId)).data.code != code
+        );
+    }
+
+    // Dining WiFi entitlements: customer proves ownership of an active unpaid order
+    match /wifiGrants/{uid} {
+      allow get: if isSignedIn() && isValidId(uid) && (request.auth.uid == uid || isOwner());
+      allow list: if isSignedIn() && isOwner();
+      allow create, update: if isSignedIn()
+        && isValidId(uid)
+        && request.auth.uid == uid
+        && isValidWifiGrant(incoming())
+        && incoming().uid == request.auth.uid
+        && incoming().grantedAt == request.time
+        && isActiveConfiguredTableId(incoming().tableId)
+        && existsAfter(/databases/$(database)/documents/orders/$(incoming().orderId))
+        && getAfter(/databases/$(database)/documents/orders/$(incoming().orderId)).data.uid == request.auth.uid
+        && getAfter(/databases/$(database)/documents/orders/$(incoming().orderId)).data.tableId == incoming().tableId
+        && getAfter(/databases/$(database)/documents/orders/$(incoming().orderId)).data.status != 'paid';
+      allow delete: if isSignedIn() && isValidId(uid) && isOwner();
+    }
+
+    // Confidential customer & owner orders: NEVER readable or writable by kitchen staff
+    match /orders/{orderId} {
+      allow get: if isSignedIn() && isValidId(orderId) && (
+        existing().uid == request.auth.uid ||
+        isOwner()
+      );
+      allow list: if isSignedIn() && (
+        existing().uid == request.auth.uid ||
+        isOwner()
+      );
+      allow create: if isSignedIn()
+        && isValidId(orderId)
+        && isValidOrder(incoming())
+        && incoming().uid == request.auth.uid
+        && incoming().status == 'new'
+        && incoming().billRequested == false
+        && incoming().payMethod == ''
+        && incoming().paidAt == null
+        && incoming().createdAt == request.time
+        && isActiveConfiguredTableId(incoming().tableId)
+        && existsAfter(/databases/$(database)/documents/kitchenOrders/$(orderId))
+        && getAfter(/databases/$(database)/documents/kitchenOrders/$(orderId)).data.tableId == incoming().tableId
+        && getAfter(/databases/$(database)/documents/kitchenOrders/$(orderId)).data.items == incoming().items
+        && getAfter(/databases/$(database)/documents/kitchenOrders/$(orderId)).data.note == incoming().note
+        && getAfter(/databases/$(database)/documents/kitchenOrders/$(orderId)).data.status == 'new'
+        && getAfter(/databases/$(database)/documents/kitchenOrders/$(orderId)).data.createdAt == request.time;
+      allow update: if isSignedIn()
+        && isValidId(orderId)
+        && isValidOrder(incoming())
+        && incoming().uid == existing().uid
+        && incoming().tableId == existing().tableId
+        && incoming().items == existing().items
+        && incoming().note == existing().note
+        && incoming().couponCode == existing().couponCode
+        && incoming().createdAt == existing().createdAt
+        && (
+          // Customer requesting bill on own unpaid order
+          (
+            existing().uid == request.auth.uid
+            && existing().status != 'paid'
+            && incoming().diff(existing()).affectedKeys().hasOnly(['billRequested', 'payMethod'])
+            && incoming().billRequested == true
+            && incoming().payMethod in ['cash', 'counter']
+          )
+          ||
+          // Owner full status and payment updates
+          (
+            isOwner()
+            && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'payMethod', 'billRequested', 'paidAt'])
+            && (
+              (incoming().status == 'paid' && existing().status != 'paid' && incoming().paidAt == request.time) ||
+              (incoming().status != 'paid' && incoming().paidAt == null) ||
+              (existing().status == 'paid' && incoming().status == 'paid' && incoming().paidAt == existing().paidAt)
+            )
+          )
+        );
+      allow delete: if isSignedIn() && isValidId(orderId) && isOwner();
+    }
+
+    // Isolated price-free, payment-free, UID-free kitchen order projections
+    match /kitchenOrders/{orderId} {
+      allow get: if isSignedIn() && isValidId(orderId) && (
+        isOwner() ||
+        (isKitchen() && resource != null && existing().status != 'paid') ||
+        (
+          exists(/databases/$(database)/documents/orders/$(orderId)) &&
+          get(/databases/$(database)/documents/orders/$(orderId)).data.uid == request.auth.uid
+        )
+      );
+      allow list: if isSignedIn() && (
+        isOwner() ||
+        (isKitchen() && existing().status != 'paid')
+      );
+      allow create: if isSignedIn()
+        && isValidId(orderId)
+        && isValidKitchenOrder(incoming())
+        && incoming().orderId == orderId
+        && (
+          (
+            incoming().status == 'new' &&
+            incoming().createdAt == request.time &&
+            isActiveConfiguredTableId(incoming().tableId) &&
+            existsAfter(/databases/$(database)/documents/orders/$(orderId)) &&
+            getAfter(/databases/$(database)/documents/orders/$(orderId)).data.uid == request.auth.uid &&
+            getAfter(/databases/$(database)/documents/orders/$(orderId)).data.tableId == incoming().tableId
+          ) ||
+          (isOwner() && isValidTableNumberId(incoming().tableId))
+        );
+      allow update: if isSignedIn()
+        && isValidId(orderId)
+        && isValidKitchenOrder(incoming())
+        && incoming().orderId == existing().orderId
+        && incoming().tableId == existing().tableId
+        && incoming().items == existing().items
+        && incoming().note == existing().note
+        && incoming().createdAt == existing().createdAt
+        && incoming().diff(existing()).affectedKeys().hasOnly(['status'])
+        && (
+          (
+            isKitchen()
+            && existing().status != 'paid'
+            && (
+              (existing().status == 'new' && incoming().status == 'preparing') ||
+              (existing().status == 'preparing' && incoming().status == 'ready') ||
+              (existing().status == 'ready' && incoming().status == 'served')
+            )
+          ) ||
+          isOwner()
+        );
+      allow delete: if isSignedIn() && isValidId(orderId) && isOwner();
+    }
+
+    // Waiter calls: customer creates unresolved call; kitchen reads unresolved & resolves; owner full read/resolve/delete
+    match /calls/{callId} {
+      allow get: if isSignedIn() && isValidId(callId) && (
+        existing().uid == request.auth.uid ||
+        isOwner() ||
+        (isKitchen() && existing().done == false)
+      );
+      allow list: if isSignedIn() && (
+        existing().uid == request.auth.uid ||
+        isOwner() ||
+        (isKitchen() && existing().done == false)
+      );
+      allow create: if isSignedIn()
+        && isValidId(callId)
+        && isValidCall(incoming())
+        && incoming().uid == request.auth.uid
+        && incoming().done == false
+        && incoming().createdAt == request.time
+        && isActiveConfiguredTableId(incoming().tableId);
+      allow update: if isSignedIn()
+        && isValidId(callId)
+        && isValidCall(incoming())
+        && isStaff()
+        && existing().done == false
+        && incoming().diff(existing()).affectedKeys().hasOnly(['done'])
+        && incoming().done == true
+        && incoming().tableId == existing().tableId
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt;
+      allow delete: if isSignedIn() && isValidId(callId) && isOwner();
+    }
+
+    // Public guest reviews: NO uid and NO couponCode allowed on new documents
+    match /reviews/{orderId} {
+      allow get: if isValidId(orderId) && (
+        (resource != null && existing().hidden == false) ||
+        isOwner() ||
+        (
+          isSignedIn() &&
+          exists(/databases/$(database)/documents/orders/$(orderId)) &&
+          get(/databases/$(database)/documents/orders/$(orderId)).data.uid == request.auth.uid
+        )
+      );
+      allow list: if existing().hidden == false || isOwner();
+      allow create: if isSignedIn()
+        && isValidId(orderId)
+        && isValidPublicReview(incoming())
+        && isValidTableNumberId(incoming().tableId)
+        && incoming().orderId == orderId
+        && incoming().hidden == false
+        && incoming().createdAt == request.time
+        && exists(/databases/$(database)/documents/orders/$(orderId))
+        && get(/databases/$(database)/documents/orders/$(orderId)).data.uid == request.auth.uid
+        && get(/databases/$(database)/documents/orders/$(orderId)).data.tableId == incoming().tableId
+        && (
+          get(/databases/$(database)/documents/orders/$(orderId)).data.status in ['served', 'paid'] ||
+          (
+            exists(/databases/$(database)/documents/kitchenOrders/$(orderId)) &&
+            get(/databases/$(database)/documents/kitchenOrders/$(orderId)).data.status == 'served'
+          )
+        );
+      allow update: if isSignedIn()
+        && isValidId(orderId)
+        && isOwner()
+        && incoming().orderId == existing().orderId
+        && incoming().tableId == existing().tableId
+        && incoming().rating == existing().rating
+        && incoming().tags == existing().tags
+        && incoming().comment == existing().comment
+        && incoming().createdAt == existing().createdAt
+        && (
+          (
+            isValidPublicReview(incoming()) &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['hidden'])
+          ) ||
+          (
+            isValidPublicReview(incoming()) &&
+            incoming().hidden == existing().hidden &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['uid', 'couponCode'])
+          ) ||
+          (
+            isValidLegacyReview(incoming()) &&
+            incoming().uid == existing().uid &&
+            incoming().couponCode == existing().couponCode &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['hidden'])
+          )
+        );
+      allow delete: if isSignedIn() && isValidId(orderId) && isOwner();
+    }
+
+    // Private review rewards: restricted strictly to authoring customer and owner
+    match /reviewRewards/{orderId} {
+      allow get: if isSignedIn() && isValidId(orderId) && (
+        isOwner() ||
+        (resource != null && existing().uid == request.auth.uid) ||
+        (
+          resource == null &&
+          exists(/databases/$(database)/documents/orders/$(orderId)) &&
+          get(/databases/$(database)/documents/orders/$(orderId)).data.uid == request.auth.uid
+        )
+      );
+      allow list: if isSignedIn() && (
+        isOwner() ||
+        existing().uid == request.auth.uid
+      );
+      allow create: if isSignedIn()
+        && isValidId(orderId)
+        && isValidReviewReward(incoming())
+        && isValidTableNumberId(incoming().tableId)
+        && incoming().orderId == orderId
+        && (
+          isOwner() ||
+          (
+            incoming().uid == request.auth.uid &&
+            incoming().createdAt == request.time &&
+            existsAfter(/databases/$(database)/documents/reviews/$(orderId)) &&
+            exists(/databases/$(database)/documents/orders/$(orderId)) &&
+            get(/databases/$(database)/documents/orders/$(orderId)).data.uid == request.auth.uid &&
+            get(/databases/$(database)/documents/orders/$(orderId)).data.tableId == incoming().tableId &&
+            (
+              get(/databases/$(database)/documents/orders/$(orderId)).data.status in ['served', 'paid'] ||
+              (
+                exists(/databases/$(database)/documents/kitchenOrders/$(orderId)) &&
+                get(/databases/$(database)/documents/kitchenOrders/$(orderId)).data.status == 'served'
+              )
+            )
+          )
+        );
+      allow update: if false;
+      allow delete: if isSignedIn() && isValidId(orderId) && isOwner();
+    }
+
+    // Permanent daily sales summaries: owner-only read/write, never deleted
+    match /dailyStats/{dateKey} {
+      allow get: if isSignedIn() && isOwner() && isValidDateKey(dateKey);
+      allow list: if isSignedIn() && isOwner();
+      allow create: if isSignedIn() && isOwner() && isValidDateKey(dateKey)
+        && isValidDailyStats(incoming())
+        && incoming().date == dateKey
+        && incoming().updatedAt == request.time;
+      allow update: if isSignedIn() && isOwner() && isValidDateKey(dateKey)
+        && isValidDailyStats(incoming())
+        && incoming().date == existing().date
+        && incoming().date == dateKey
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'date', 'ordersCount', 'totalSales', 'cashTotal', 'counterTotal', 'itemCounts', 'updatedAt'
+        ]);
+      allow delete: if false;
+    }
+
+    // Owner operational audit logs: owner-only create and read; immutable
+    match /auditLogs/{logId} {
+      allow get: if isSignedIn() && isOwner() && isValidId(logId);
+      allow list: if isSignedIn() && isOwner();
+      allow create: if isSignedIn()
+        && isOwner()
+        && isValidId(logId)
+        && isValidAuditLog(incoming())
+        && incoming().actorUid == request.auth.uid
+        && incoming().createdAt == request.time;
+      allow update, delete: if false;
+    }
+  }
+}
