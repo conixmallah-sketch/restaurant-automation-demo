@@ -74,6 +74,7 @@ describe('Owner Reset Web Data Guards & Scope', () => {
       'kitchenOrders',
       'calls',
       'wifiGrants',
+      'tableSessions',
       'dailyStats',
     ]);
     assert.equal(defaultCollections.includes('menu'), false);

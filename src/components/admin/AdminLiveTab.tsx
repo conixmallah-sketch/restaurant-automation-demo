@@ -7,6 +7,7 @@ import { logOwnerAction } from '../../lib/auditLog';
 import type { PaymentDueTable } from '../../lib/paymentDue';
 import { buildLiveOrdersNewestFirstFeed } from '../../lib/liveOrderSort';
 import type { TableCombinedGroup } from '../../lib/tableGrouping';
+import { closeAndResetTableSession } from '../../lib/tableSessions';
 import {
   computeOrderCountdown,
   computeOrderTotal,
@@ -85,6 +86,7 @@ export function AdminLiveTab({
   const [showTableWiseCheckout, setShowTableWiseCheckout] = useState(true);
   const [clearPayMethod, setClearPayMethod] = useState<Exclude<PayMethod, ''>>('counter');
   const [busy, setBusy] = useState(false);
+  const [resettingSessionTableId, setResettingSessionTableId] = useState<string | null>(null);
   const actionLockRef = useRef(false);
 
   const prepMinutes = settings.prepTime || 15;
@@ -256,6 +258,28 @@ export function AdminLiveTab({
       .finally(() => {
         actionLockRef.current = false;
       });
+  };
+
+  const handleResetTableSession = async (tableId: string) => {
+    if (actionLockRef.current || resettingSessionTableId) return;
+    actionLockRef.current = true;
+    setResettingSessionTableId(tableId);
+    try {
+      await closeAndResetTableSession(tableId);
+      showToast(
+        `Table ${tableId} session closed & reset. Previous customer links are now expired.`
+      );
+    } catch (err) {
+      showToast('Could not reset table session.');
+      try {
+        handleFirestoreError(err, OperationType.WRITE, `tableStates/${tableId}`);
+      } catch {
+        // Logged
+      }
+    } finally {
+      actionLockRef.current = false;
+      setResettingSessionTableId(null);
+    }
   };
 
   return (
@@ -850,6 +874,18 @@ export function AdminLiveTab({
                     <p className="text-sm font-normal text-neutral-500 dark:text-neutral-400">
                       No active orders on this table right now.
                     </p>
+                    <div className="pt-3">
+                      <button
+                        type="button"
+                        disabled={resettingSessionTableId === selectedTable}
+                        onClick={() => void handleResetTableSession(selectedTable)}
+                        className="spring-transition active:scale-[0.98] min-h-[40px] px-4 rounded-full border border-neutral-300 dark:border-neutral-700 text-xs font-medium text-neutral-700 dark:text-neutral-300 hover:bg-neutral-100 dark:hover:bg-neutral-900 disabled:opacity-50"
+                      >
+                        {resettingSessionTableId === selectedTable
+                          ? 'Resetting session…'
+                          : 'Close & reset session'}
+                      </button>
+                    </div>
                   </div>
                 ) : (
                   <div className="space-y-3">
@@ -1072,6 +1108,17 @@ export function AdminLiveTab({
                         : 'Clear waiter call'}
                     </button>
                   )}
+
+                  <button
+                    type="button"
+                    disabled={resettingSessionTableId === selectedTable}
+                    onClick={() => void handleResetTableSession(selectedTable)}
+                    className="spring-transition active:scale-[0.98] w-full min-h-[40px] rounded-full border border-neutral-300 dark:border-neutral-700 text-xs font-medium text-neutral-700 dark:text-neutral-300 hover:bg-neutral-100 dark:hover:bg-neutral-900 disabled:opacity-50"
+                  >
+                    {resettingSessionTableId === selectedTable
+                      ? 'Resetting session…'
+                      : 'Close & reset session'}
+                  </button>
                 </div>
               )}
             </motion.div>

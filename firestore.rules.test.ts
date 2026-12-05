@@ -16,7 +16,9 @@ export interface AdversarialPayload {
     | 'wifiGrants'
     | 'settings'
     | 'tableMappings'
-    | 'tableCodes';
+    | 'tableCodes'
+    | 'tableStates'
+    | 'tableSessions';
   operation: 'get' | 'list' | 'create' | 'update' | 'delete';
   actor: 'unauthenticated' | 'customer' | 'otherCustomer' | 'kitchen' | 'owner';
   payload?: Record<string, unknown>;
@@ -252,4 +254,72 @@ export const DIRTY_DOZEN_PAYLOADS: AdversarialPayload[] = [
     payload: { numberOfTables: 51 },
     expectedResult: 'PERMISSION_DENIED',
   },
+  {
+    name: '22. Forged Table Session With Mismatched Table Code',
+    collection: 'tableSessions',
+    operation: 'create',
+    actor: 'customer',
+    payload: {
+      sessionId: 'sess_forged_12345678901234',
+      tableId: '2',
+      tableCode: 'hdu1v33',
+      uid: 'cust_1',
+      epoch: 1,
+      status: 'active',
+    },
+    expectedResult: 'PERMISSION_DENIED',
+  },
+  {
+    name: '23. Customer Mutating tableStates Epoch',
+    collection: 'tableStates',
+    operation: 'update',
+    actor: 'customer',
+    payload: { epoch: 1 },
+    expectedResult: 'PERMISSION_DENIED',
+  },
+  {
+    name: '24. Order With Closed or Stale-Epoch Session ID',
+    collection: 'orders',
+    operation: 'create',
+    actor: 'customer',
+    payload: {
+      tableId: '1',
+      uid: 'cust_1',
+      sessionId: 'sess_closed_1234567890123',
+      items: [{ id: 'item_1', qty: 1 }],
+      note: '',
+      status: 'new',
+      payMethod: '',
+      billRequested: false,
+      couponCode: '',
+    },
+    expectedResult: 'PERMISSION_DENIED',
+  },
+  {
+    name: '25. Cross-Table Order Using Another Table Session ID',
+    collection: 'orders',
+    operation: 'create',
+    actor: 'customer',
+    payload: {
+      tableId: '2',
+      uid: 'cust_1',
+      sessionId: 'sess_table1_1234567890123',
+      items: [{ id: 'item_1', qty: 1 }],
+      note: '',
+      status: 'new',
+      payMethod: '',
+      billRequested: false,
+      couponCode: '',
+    },
+    expectedResult: 'PERMISSION_DENIED',
+  },
+  {
+    name: '26. Customer Reopening Own Closed Table Session',
+    collection: 'tableSessions',
+    operation: 'update',
+    actor: 'customer',
+    payload: { status: 'active', closedAt: null },
+    expectedResult: 'PERMISSION_DENIED',
+  },
 ];
+

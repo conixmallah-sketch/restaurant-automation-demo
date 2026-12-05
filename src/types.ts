@@ -32,6 +32,7 @@ export interface Order {
   id: string;
   tableId: string;
   uid: string;
+  sessionId?: string;
   items: OrderItem[];
   note: string;
   status: OrderStatus;
@@ -47,6 +48,7 @@ export interface WaiterCall {
   id: string;
   tableId: string;
   uid: string;
+  sessionId?: string;
   done: boolean;
   createdAt: Timestamp | null;
 }
@@ -163,5 +165,25 @@ export interface TableCodeRecord {
   tableId: string;
   createdAt: Timestamp | null;
   updatedAt: Timestamp | null;
+}
+
+export type TableSessionStatus = 'active' | 'closed';
+
+export interface TableStateRecord {
+  tableId: string;
+  tableNumber: number;
+  epoch: number;
+  updatedAt: Timestamp | null;
+}
+
+export interface TableSessionRecord {
+  sessionId: string;
+  tableId: string;
+  tableCode: string;
+  uid: string;
+  epoch: number;
+  status: TableSessionStatus;
+  createdAt: Timestamp | null;
+  closedAt: Timestamp | null;
 }
 

@@ -48,6 +48,7 @@ import {
 } from '../lib/paymentDue';
 import { dedupeAndSortLiveOrdersNewestFirst } from '../lib/liveOrderSort';
 import { groupActiveOrdersByTable } from '../lib/tableGrouping';
+import { closeAndResetTableSession, closeSingleTableSession } from '../lib/tableSessions';
 import { STAFF_BASE_PATH, useRouter } from '../lib/router';
 import {
   computeOrderTotal,
@@ -267,6 +268,7 @@ function AdminDashboardContent() {
             id: d.id,
             tableId: String(data.tableId || ''),
             uid: String(data.uid || ''),
+            sessionId: typeof data.sessionId === 'string' ? data.sessionId : undefined,
             items: Array.isArray(data.items) ? data.items : [],
             note: String(data.note || ''),
             status: (data.status as Order['status']) || 'new',
@@ -571,6 +573,7 @@ function AdminDashboardContent() {
               id: d.id,
               tableId: String(data.tableId || ''),
               uid: String(data.uid || ''),
+              sessionId: typeof data.sessionId === 'string' ? data.sessionId : undefined,
               items: Array.isArray(data.items) ? data.items : [],
               note: String(data.note || ''),
               status: (data.status as Order['status']) || 'new',
@@ -925,6 +928,36 @@ function AdminDashboardContent() {
           `table_${tableId}`,
           `Marked ${paidIds.length} order(s) paid (${payMethod}) for Table ${tableId}`
         );
+        if (options?.resolveTableCalls) {
+          void closeAndResetTableSession(tableId, { silentAudit: true }).catch(() => {
+            // Non-blocking: payment already committed
+          });
+        } else {
+          const remainingSessionIds = new Set(
+            activeOrders
+              .filter(
+                (o) =>
+                  o.tableId === tableId &&
+                  !paidIdSet.has(o.id) &&
+                  o.status !== 'paid' &&
+                  Boolean(o.sessionId)
+              )
+              .map((o) => o.sessionId as string)
+          );
+          const sessionIdsToClose = Array.from(
+            new Set(
+              validOrders
+                .map((o) => o.sessionId)
+                .filter(
+                  (sid): sid is string =>
+                    typeof sid === 'string' && sid.length > 0 && !remainingSessionIds.has(sid)
+                )
+            )
+          );
+          if (sessionIdsToClose.length > 0) {
+            void Promise.all(sessionIdsToClose.map((sid) => closeSingleTableSession(sid)));
+          }
+        }
       })
       .catch((err) => {
         setOptimisticPaidIds((prev) => {

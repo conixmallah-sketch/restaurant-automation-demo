@@ -15,6 +15,10 @@ service cloud.firestore {
       return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
     }
 
+    function isValidSessionId(sessionId) {
+      return sessionId is string && sessionId.size() >= 20 && sessionId.size() <= 64 && sessionId.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
     function isValidTableId(tableId) {
       return tableId is string && tableId.size() >= 1 && tableId.size() <= 16 && tableId.matches('^[a-zA-Z0-9_\\-]+$');
     }
@@ -71,6 +75,24 @@ service cloud.firestore {
 
     function isValidHttpsOrEmpty(val, maxLen) {
       return val is string && val.size() <= maxLen && (val == '' || val.matches('^https://.*'));
+    }
+
+    function currentTableEpoch(tableId) {
+      return exists(/databases/$(database)/documents/tableStates/$(tableId))
+        ? get(/databases/$(database)/documents/tableStates/$(tableId)).data.epoch
+        : 1;
+    }
+
+    function isValidActiveSession(sessionId, uid, tableId) {
+      return isValidSessionId(sessionId)
+        && isValidTableNumberId(tableId)
+        && exists(/databases/$(database)/documents/tableSessions/$(sessionId))
+        && get(/databases/$(database)/documents/tableSessions/$(sessionId)).data.sessionId == sessionId
+        && get(/databases/$(database)/documents/tableSessions/$(sessionId)).data.uid == uid
+        && get(/databases/$(database)/documents/tableSessions/$(sessionId)).data.tableId == tableId
+        && get(/databases/$(database)/documents/tableSessions/$(sessionId)).data.status == 'active'
+        && get(/databases/$(database)/documents/tableSessions/$(sessionId)).data.epoch == currentTableEpoch(tableId)
+        && request.time < get(/databases/$(database)/documents/tableSessions/$(sessionId)).data.createdAt + duration.value(6, 'h');
     }
 
     function hasActiveWifiGrant() {
@@ -175,6 +197,33 @@ service cloud.firestore {
         && data.updatedAt is timestamp;
     }
 
+    function isValidTableState(data) {
+      return data.keys().hasAll(['tableId', 'tableNumber', 'epoch', 'updatedAt'])
+        && data.keys().hasOnly(['tableId', 'tableNumber', 'epoch', 'updatedAt'])
+        && isValidTableNumberId(data.tableId)
+        && data.tableNumber is int && data.tableNumber >= 1 && data.tableNumber <= 50
+        && data.tableId == string(data.tableNumber)
+        && data.epoch is int && data.epoch >= 1 && data.epoch <= 10000000
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidTableSession(data) {
+      return data.keys().hasAll([
+          'sessionId', 'tableId', 'tableCode', 'uid', 'epoch', 'status', 'createdAt', 'closedAt'
+        ])
+        && data.keys().hasOnly([
+          'sessionId', 'tableId', 'tableCode', 'uid', 'epoch', 'status', 'createdAt', 'closedAt'
+        ])
+        && isValidSessionId(data.sessionId)
+        && isValidTableNumberId(data.tableId)
+        && isValidTableCode(data.tableCode)
+        && data.uid is string && data.uid.size() >= 1 && data.uid.size() <= 128
+        && data.epoch is int && data.epoch >= 1 && data.epoch <= 10000000
+        && data.status is string && data.status in ['active', 'closed']
+        && data.createdAt is timestamp
+        && (data.closedAt == null || data.closedAt is timestamp);
+    }
+
     function isValidWifiGrant(data) {
       return data.keys().hasAll(['uid', 'orderId', 'tableId', 'grantedAt'])
         && data.keys().hasOnly(['uid', 'orderId', 'tableId', 'grantedAt'])
@@ -191,10 +240,11 @@ service cloud.firestore {
         ])
         && data.keys().hasOnly([
           'tableId', 'uid', 'items', 'note', 'status',
-          'payMethod', 'billRequested', 'couponCode', 'createdAt', 'paidAt'
+          'payMethod', 'billRequested', 'couponCode', 'createdAt', 'paidAt', 'sessionId'
         ])
         && isValidTableId(data.tableId)
         && data.uid is string && data.uid.size() >= 1 && data.uid.size() <= 128
+        && (!('sessionId' in data) || isValidSessionId(data.sessionId))
         && data.items is list && data.items.size() >= 1 && data.items.size() <= 30
         && data.items[0] is map
         && data.items[0].keys().hasAll(['id', 'qty'])
@@ -228,9 +278,10 @@ service cloud.firestore {
 
     function isValidCall(data) {
       return data.keys().hasAll(['tableId', 'uid', 'done', 'createdAt'])
-        && data.keys().hasOnly(['tableId', 'uid', 'done', 'createdAt'])
+        && data.keys().hasOnly(['tableId', 'uid', 'done', 'createdAt', 'sessionId'])
         && isValidTableId(data.tableId)
         && data.uid is string && data.uid.size() >= 1 && data.uid.size() <= 128
+        && (!('sessionId' in data) || isValidSessionId(data.sessionId))
         && data.done is bool
         && data.createdAt is timestamp;
     }
@@ -306,6 +357,7 @@ service cloud.firestore {
         && data.keys().hasOnly(['action', 'actorUid', 'targetId', 'summary', 'createdAt'])
         && data.action is string && data.action in [
           'payment_received', 'payment_undone', 'table_cleared',
+          'table_session_closed',
           'order_status_updated', 'order_deleted',
           'menu_item_created', 'menu_item_updated', 'menu_item_deleted',
           'menu_availability_toggled', 'menu_demo_seeded',
@@ -463,6 +515,69 @@ service cloud.firestore {
         );
     }
 
+    // Current visit epoch per table (1..50): signed-in single-doc get; owner-only list and monotonic epoch writes
+    match /tableStates/{tableId} {
+      allow get: if isSignedIn() && isValidTableNumberId(tableId);
+      allow list: if isSignedIn() && isOwner();
+      allow create: if isSignedIn()
+        && isValidTableNumberId(tableId)
+        && isOwner()
+        && isValidTableState(incoming())
+        && incoming().tableId == tableId
+        && incoming().epoch >= 1
+        && incoming().updatedAt == request.time;
+      allow update: if isSignedIn()
+        && isValidTableNumberId(tableId)
+        && isOwner()
+        && isValidTableState(incoming())
+        && incoming().tableId == existing().tableId
+        && incoming().tableNumber == existing().tableNumber
+        && incoming().epoch > existing().epoch
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['epoch', 'updatedAt']);
+      allow delete: if isSignedIn() && isValidTableNumberId(tableId) && isOwner();
+    }
+
+    // Server-validated per-visit table sessions: customer creates active session bound to UID + verified tableCode + current epoch; owner closes/deletes
+    match /tableSessions/{sessionId} {
+      allow get: if isSignedIn() && isValidSessionId(sessionId) && (
+        isOwner() ||
+        (resource != null && existing().uid == request.auth.uid)
+      );
+      allow list: if isSignedIn() && (
+        isOwner() ||
+        existing().uid == request.auth.uid
+      );
+      allow create: if isSignedIn()
+        && isValidSessionId(sessionId)
+        && isValidTableSession(incoming())
+        && incoming().sessionId == sessionId
+        && incoming().uid == request.auth.uid
+        && incoming().status == 'active'
+        && incoming().closedAt == null
+        && incoming().createdAt == request.time
+        && isActiveConfiguredTableId(incoming().tableId)
+        && isValidTableCode(incoming().tableCode)
+        && exists(/databases/$(database)/documents/tableCodes/$(incoming().tableCode))
+        && get(/databases/$(database)/documents/tableCodes/$(incoming().tableCode)).data.tableId == incoming().tableId
+        && incoming().epoch == currentTableEpoch(incoming().tableId);
+      allow update: if isSignedIn()
+        && isValidSessionId(sessionId)
+        && isOwner()
+        && isValidTableSession(incoming())
+        && incoming().sessionId == existing().sessionId
+        && incoming().tableId == existing().tableId
+        && incoming().tableCode == existing().tableCode
+        && incoming().uid == existing().uid
+        && incoming().epoch == existing().epoch
+        && incoming().createdAt == existing().createdAt
+        && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'closedAt'])
+        && existing().status == 'active'
+        && incoming().status == 'closed'
+        && incoming().closedAt == request.time;
+      allow delete: if isSignedIn() && isValidSessionId(sessionId) && isOwner();
+    }
+
     // Dining WiFi entitlements: customer proves ownership of an active unpaid order
     match /wifiGrants/{uid} {
       allow get: if isSignedIn() && isValidId(uid) && (request.auth.uid == uid || isOwner());
@@ -501,6 +616,8 @@ service cloud.firestore {
         && incoming().paidAt == null
         && incoming().createdAt == request.time
         && isActiveConfiguredTableId(incoming().tableId)
+        && 'sessionId' in incoming()
+        && isValidActiveSession(incoming().sessionId, request.auth.uid, incoming().tableId)
         && existsAfter(/databases/$(database)/documents/kitchenOrders/$(orderId))
         && getAfter(/databases/$(database)/documents/kitchenOrders/$(orderId)).data.tableId == incoming().tableId
         && getAfter(/databases/$(database)/documents/kitchenOrders/$(orderId)).data.items == incoming().items
@@ -517,10 +634,20 @@ service cloud.firestore {
         && incoming().couponCode == existing().couponCode
         && incoming().createdAt == existing().createdAt
         && (
-          // Customer requesting bill on own unpaid order
+          (!('sessionId' in existing()) && !('sessionId' in incoming())) ||
+          (
+            'sessionId' in existing() &&
+            'sessionId' in incoming() &&
+            incoming().sessionId == existing().sessionId
+          )
+        )
+        && (
+          // Customer requesting bill on own unpaid order within an active server-validated session
           (
             existing().uid == request.auth.uid
             && existing().status != 'paid'
+            && 'sessionId' in existing()
+            && isValidActiveSession(existing().sessionId, request.auth.uid, existing().tableId)
             && incoming().diff(existing()).affectedKeys().hasOnly(['billRequested', 'payMethod'])
             && incoming().billRequested == true
             && incoming().payMethod in ['cash', 'counter']
@@ -593,7 +720,7 @@ service cloud.firestore {
       allow delete: if isSignedIn() && isValidId(orderId) && isOwner();
     }
 
-    // Waiter calls: customer creates unresolved call; kitchen reads unresolved & resolves; owner full read/resolve/delete
+    // Waiter calls: customer creates unresolved call within active session; kitchen reads unresolved & resolves; owner full read/resolve/delete
     match /calls/{callId} {
       allow get: if isSignedIn() && isValidId(callId) && (
         existing().uid == request.auth.uid ||
@@ -611,7 +738,9 @@ service cloud.firestore {
         && incoming().uid == request.auth.uid
         && incoming().done == false
         && incoming().createdAt == request.time
-        && isActiveConfiguredTableId(incoming().tableId);
+        && isActiveConfiguredTableId(incoming().tableId)
+        && 'sessionId' in incoming()
+        && isValidActiveSession(incoming().sessionId, request.auth.uid, incoming().tableId);
       allow update: if isSignedIn()
         && isValidId(callId)
         && isValidCall(incoming())
@@ -621,7 +750,15 @@ service cloud.firestore {
         && incoming().done == true
         && incoming().tableId == existing().tableId
         && incoming().uid == existing().uid
-        && incoming().createdAt == existing().createdAt;
+        && incoming().createdAt == existing().createdAt
+        && (
+          (!('sessionId' in existing()) && !('sessionId' in incoming())) ||
+          (
+            'sessionId' in existing() &&
+            'sessionId' in incoming() &&
+            incoming().sessionId == existing().sessionId
+          )
+        );
       allow delete: if isSignedIn() && isValidId(callId) && isOwner();
     }
 

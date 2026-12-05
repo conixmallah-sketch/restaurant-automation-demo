@@ -65,7 +65,7 @@ if (isFirebaseConfigured) {
     dbInstance = getFirestore(appInstance, dbId);
   }
 
-  if (import.meta.env.VITE_USE_FIREBASE_EMULATORS === 'true') {
+  if (import.meta.env?.VITE_USE_FIREBASE_EMULATORS === 'true') {
     try {
       connectAuthEmulator(authInstance, 'http://127.0.0.1:9099', { disableWarnings: true });
       connectFirestoreEmulator(dbInstance, '127.0.0.1', 8080);
@@ -115,7 +115,7 @@ export function handleFirestoreError(
       isAnonymous: currentUser?.isAnonymous ?? null,
     },
   };
-  if (import.meta.env.DEV) {
+  if (import.meta.env?.DEV) {
     console.error('Firestore Error:', JSON.stringify(errInfo));
   }
   throw new Error(JSON.stringify(errInfo));

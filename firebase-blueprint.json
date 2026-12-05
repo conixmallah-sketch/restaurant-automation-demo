@@ -45,11 +45,12 @@
     },
     "Order": {
       "title": "Order",
-      "description": "Confidential customer & owner table order containing item IDs, quantities, payment status, and coupon input (inaccessible to kitchen staff).",
+      "description": "Confidential customer & owner table order containing item IDs, quantities, payment status, session reference, and coupon input (inaccessible to kitchen staff).",
       "type": "object",
       "properties": {
         "tableId": { "type": "string", "minLength": 1, "maxLength": 2, "pattern": "^([1-9]|[1-4][0-9]|50)$" },
         "uid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "sessionId": { "type": "string", "minLength": 20, "maxLength": 64, "pattern": "^[a-zA-Z0-9_-]+$" },
         "items": { "type": "array" },
         "note": { "type": "string", "maxLength": 300 },
         "status": { "type": "string", "enum": ["new", "preparing", "ready", "served", "paid"] },
@@ -92,6 +93,7 @@
       "properties": {
         "tableId": { "type": "string", "minLength": 1, "maxLength": 2, "pattern": "^([1-9]|[1-4][0-9]|50)$" },
         "uid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "sessionId": { "type": "string", "minLength": 20, "maxLength": 64, "pattern": "^[a-zA-Z0-9_-]+$" },
         "done": { "type": "boolean" },
         "createdAt": { "type": "string", "format": "date-time" }
       },
@@ -244,6 +246,34 @@
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["code", "tableNumber", "tableId", "createdAt", "updatedAt"]
+    },
+    "TableState": {
+      "title": "TableState",
+      "description": "Server-validated monotonic visit epoch per table (1..50); owner increments epoch when closing or resetting a table session.",
+      "type": "object",
+      "properties": {
+        "tableId": { "type": "string", "minLength": 1, "maxLength": 2, "pattern": "^([1-9]|[1-4][0-9]|50)$" },
+        "tableNumber": { "type": "integer" },
+        "epoch": { "type": "integer" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["tableId", "tableNumber", "epoch", "updatedAt"]
+    },
+    "TableSession": {
+      "title": "TableSession",
+      "description": "Per-visit server-validated ordering session bound to an authenticated guest UID, verified tableCode, tableId, active table epoch, and server creation time.",
+      "type": "object",
+      "properties": {
+        "sessionId": { "type": "string", "minLength": 20, "maxLength": 64, "pattern": "^[a-zA-Z0-9_-]+$" },
+        "tableId": { "type": "string", "minLength": 1, "maxLength": 2, "pattern": "^([1-9]|[1-4][0-9]|50)$" },
+        "tableCode": { "type": "string", "minLength": 7, "maxLength": 7, "pattern": "^[a-z0-9]{7}$" },
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "epoch": { "type": "integer" },
+        "status": { "type": "string", "enum": ["active", "closed"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "closedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["sessionId", "tableId", "tableCode", "uid", "epoch", "status", "createdAt", "closedAt"]
     }
   },
   "firestore": {
@@ -298,6 +328,14 @@
     "/tableCodes/{code}": {
       "schema": { "$ref": "#/entities/TableCode" },
       "description": "Single-document lookup from random 7-char code to table number; list & writes restricted to owner."
+    },
+    "/tableStates/{tableId}": {
+      "schema": { "$ref": "#/entities/TableState" },
+      "description": "Current active visit epoch per table; signed-in single-doc get, owner-only list and monotonic epoch writes."
+    },
+    "/tableSessions/{sessionId}": {
+      "schema": { "$ref": "#/entities/TableSession" },
+      "description": "Unique per-visit table session bound to guest UID, verified tableCode, tableId, and table epoch; customer create-only, owner close/delete."
     }
   }
 }

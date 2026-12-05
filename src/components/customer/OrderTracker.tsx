@@ -56,6 +56,7 @@ export function OrderTracker({
       return (
         <section
           aria-label="Live Orders"
+          data-tour="live-orders-section"
           className="rounded-[20px] border border-neutral-300 dark:border-neutral-700 bg-neutral-50/70 dark:bg-neutral-950 px-4 py-3.5 flex flex-wrap items-center justify-between gap-3"
         >
           <p className="text-xs text-neutral-600 dark:text-neutral-400">
@@ -79,6 +80,7 @@ export function OrderTracker({
       return (
         <section
           aria-label="Live Orders"
+          data-tour="live-orders-section"
           className="rounded-[20px] border border-neutral-200 dark:border-neutral-800 bg-neutral-50/70 dark:bg-neutral-950 px-4 py-3.5 text-center"
         >
           <p className="text-xs text-neutral-500 dark:text-neutral-400">
@@ -91,6 +93,7 @@ export function OrderTracker({
     return (
       <section
         aria-label="Live Orders"
+        data-tour="live-orders-section"
         className="rounded-[20px] border border-neutral-200 dark:border-neutral-800 bg-neutral-50/70 dark:bg-neutral-950 px-4 py-3.5 text-center"
       >
         <p className="text-xs text-neutral-500 dark:text-neutral-400">
@@ -121,9 +124,12 @@ export function OrderTracker({
       });
   };
 
+  const firstBillableOrderId =
+    orders.find((o) => o.status !== 'paid' && !o.billRequested)?.id ?? null;
+
   return (
     <section aria-label="Live Orders" className="space-y-4">
-      <div className="flex items-center justify-between">
+      <div data-tour="live-orders-section" className="flex items-center justify-between">
         <div className="flex items-center gap-2">
           <span className="h-2 w-2 rounded-full live-dot" />
           <h2 className="text-lg font-semibold tracking-tight">Live Orders</h2>
@@ -311,6 +317,7 @@ export function OrderTracker({
                 ) : (
                   <button
                     type="button"
+                    data-tour={order.id === firstBillableOrderId ? 'request-bill-btn' : undefined}
                     onClick={() => {
                       setSelectedPayMethod('counter');
                       setBillOrder(order);

@@ -63,6 +63,13 @@ export function describeResetScope(options: ResetScopeOptions): ResetScopeDescri
       optional: false,
     },
     {
+      id: 'tableSessions',
+      label: 'Active & past customer table sessions',
+      collectionNames: ['tableSessions'],
+      mode: 'delete',
+      optional: false,
+    },
+    {
       id: 'dailyStats',
       label: 'Sales & dashboard daily statistics (counters reset to 0)',
       collectionNames: ['dailyStats'],
@@ -103,7 +110,7 @@ export function describeResetScope(options: ResetScopeOptions): ResetScopeDescri
 }
 
 export function buildResetScopeSummary(options: ResetScopeOptions): string {
-  const parts = ['orders', 'kitchenOrders', 'calls', 'wifiGrants', 'dailyStats(zeroed)'];
+  const parts = ['orders', 'kitchenOrders', 'calls', 'wifiGrants', 'tableSessions', 'dailyStats(zeroed)'];
   if (options.includeReviews) parts.push('reviews', 'reviewRewards');
   if (options.includeMenu) parts.push('menu');
   if (options.includeTableMappings) parts.push('tableMappings', 'tableCodes');

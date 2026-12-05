@@ -20,6 +20,7 @@ import {
   Check,
   Clock,
   Copy,
+  HelpCircle,
   MapPin,
   Menu,
   Phone,
@@ -40,11 +41,19 @@ import { useSettings } from '../context/SettingsContext';
 import { partitionCustomerOrders } from '../lib/customerOrders';
 import { isCustomerTablePaymentDue } from '../lib/paymentDue';
 import {
+  buildTableSessionPath,
   clampNumberOfTables,
   extractTableCodeParam,
   isValidTableNumberStr,
 } from '../lib/qrParams';
 import { useRouter } from '../lib/router';
+import {
+  createServerTableSession,
+  evaluateTableSessionValidity,
+  EXPIRED_TABLE_SESSION_MESSAGE,
+  isPermissionDeniedError,
+  verifyActiveTableSessionFromServer,
+} from '../lib/tableSessions';
 import {
   generateCouponCode,
   isValidGoogleMapsUrl,
@@ -76,6 +85,16 @@ import { CartModal, FloatingCartBar } from '../components/customer/CartSheet';
 import { OrderTracker } from '../components/customer/OrderTracker';
 import { CustomerOrderHistory } from '../components/customer/CustomerOrderHistory';
 import { OrderReviewModal } from '../components/customer/OrderReviewModal';
+import {
+  CustomerOnboardingTour,
+  WelcomeTourTooltip,
+} from '../components/customer/CustomerOnboardingTour';
+import {
+  buildCustomerTourSteps,
+  hasCompletedCustomerTour,
+  markCustomerTourCompleted,
+  type CustomerTourStepId,
+} from '../lib/customerTour';
 import { useOnlineStatus } from '../hooks/useOnlineStatus';
 
 function getCartStorageKey(tableId: string, uid?: string | null): string {
@@ -107,6 +126,19 @@ type TableLookupState =
       message: string;
     };
 
+type TableSessionState =
+  | { status: 'idle' }
+  | { status: 'initializing' }
+  | {
+      status: 'active';
+      sessionId: string;
+      tableId: string;
+      tableCode: string;
+      epoch: number;
+    }
+  | { status: 'expired'; message: string }
+  | { status: 'error'; message: string };
+
 export default function CustomerPage() {
   const { search, navigate } = useRouter();
   const { user, authReady, anonLoading, anonError, ensureAnonymousCustomer } = useAuth();
@@ -115,7 +147,7 @@ export default function CustomerPage() {
   const { showToast } = useToast();
   const isOnline = useOnlineStatus();
 
-  const { rawTableParam, validTableCode } = useMemo(
+  const { rawTableParam, validTableCode, rawSessionParam, validSessionId } = useMemo(
     () => extractTableCodeParam(search),
     [search]
   );
@@ -123,6 +155,8 @@ export default function CustomerPage() {
   const [resolvedCodeDoc, setResolvedCodeDoc] = useState<ResolvedCodeDoc | null>(null);
   const [codeLookupError, setCodeLookupError] = useState(false);
   const [lookupRetryNonce, setLookupRetryNonce] = useState(0);
+  const [tableSession, setTableSession] = useState<TableSessionState>({ status: 'idle' });
+  const [sessionRetryNonce, setSessionRetryNonce] = useState(0);
 
   const tableLookup = useMemo<TableLookupState>(() => {
     if (!rawTableParam) {
@@ -234,6 +268,8 @@ export default function CustomerPage() {
   const [sessionLost, setSessionLost] = useState(false);
   const [customerView, setCustomerView] = useState<'main' | 'history'>('main');
   const [navMenuOpen, setNavMenuOpen] = useState(false);
+  const [tourStage, setTourStage] = useState<'idle' | 'welcome' | 'active'>('idle');
+  const [tourStepId, setTourStepId] = useState<CustomerTourStepId>('menu');
 
   const navMenuRef = useRef<HTMLDivElement | null>(null);
   const prevStatusesRef = useRef<Map<string, Order['status']>>(new Map());
@@ -243,6 +279,17 @@ export default function CustomerPage() {
   const callWaiterLockRef = useRef(false);
   const requestBillLockRef = useRef(false);
   const prevSessionUidRef = useRef<string | null>(null);
+  const hasCheckedWelcomeTourRef = useRef(false);
+  const tourAdvanceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const tourStateRef = useRef<{ stage: 'idle' | 'welcome' | 'active'; stepId: CustomerTourStepId }>({
+    stage: 'idle',
+    stepId: 'menu',
+  });
+  tourStateRef.current = { stage: tourStage, stepId: tourStepId };
+  const sessionCreationRef = useRef<{
+    key: string;
+    promise: Promise<{ sessionId: string; epoch: number }>;
+  } | null>(null);
   const nowMsRef = useRef(nowMs);
   nowMsRef.current = nowMs;
   const isOnlineRef = useRef(isOnline);
@@ -260,10 +307,21 @@ export default function CustomerPage() {
     setNavMenuOpen(false);
   }, [validTableCode]);
 
-  // Close hamburger menu on outside pointer or Escape key
+  // Clean up pending tour timers
+  useEffect(() => {
+    return () => {
+      if (tourAdvanceTimerRef.current) {
+        clearTimeout(tourAdvanceTimerRef.current);
+        tourAdvanceTimerRef.current = null;
+      }
+    };
+  }, []);
+
+  // Close hamburger menu on outside pointer or Escape key (paused during active tour so floating tooltip clicks keep menu open)
   useEffect(() => {
     if (!navMenuOpen) return;
     const handlePointerDown = (e: PointerEvent) => {
+      if (tourStateRef.current.stage === 'active') return;
       if (navMenuRef.current && !navMenuRef.current.contains(e.target as Node)) {
         setNavMenuOpen(false);
       }
@@ -469,6 +527,293 @@ export default function CustomerPage() {
     }
   }, [isTableResolved, authReady, user, anonLoading, isOnline, ensureAnonymousCustomer]);
 
+  // Server-validated table session lifecycle:
+  // - If URL includes ?session=..., validate against Firestore tableSessions + tableStates (never auto-recreate expired history URLs)
+  // - If URL has only ?table=<code>, create a unique server-tracked session and replace URL with ?table=<code>&session=<sessionId>
+  useEffect(() => {
+    if (!isTableResolved || !resolvedTableId || !validTableCode) {
+      setTableSession({ status: 'idle' });
+      return;
+    }
+
+    if (rawSessionParam && !validSessionId) {
+      setTableSession({ status: 'expired', message: EXPIRED_TABLE_SESSION_MESSAGE });
+      return;
+    }
+
+    if (!isFirebaseConfigured || !db) {
+      setTableSession({
+        status: 'error',
+        message: 'Ordering service is unavailable right now.',
+      });
+      return;
+    }
+
+    if (!authReady || anonLoading) {
+      setTableSession((prev) =>
+        prev.status === 'active' &&
+        prev.sessionId === validSessionId &&
+        prev.tableId === resolvedTableId &&
+        prev.tableCode === validTableCode
+          ? prev
+          : { status: 'initializing' }
+      );
+      return;
+    }
+
+    if (!user?.uid) {
+      if (anonError || !isOnline) {
+        setTableSession({
+          status: 'error',
+          message:
+            'Could not start a secure table session. Please check your connection and try again.',
+        });
+      } else {
+        setTableSession({ status: 'initializing' });
+      }
+      return;
+    }
+
+    let cancelled = false;
+    const uid = user.uid;
+
+    // Fresh QR scan without ?session= parameter -> create unique server-tracked session
+    if (!rawSessionParam) {
+      if (!isOnline) {
+        setTableSession({
+          status: 'error',
+          message:
+            'Could not start a table session while offline. Please check your connection and try again.',
+        });
+        return;
+      }
+
+      setTableSession({ status: 'initializing' });
+      const creationKey = `${resolvedTableId}:${validTableCode}:${uid}:${sessionRetryNonce}`;
+      let pending = sessionCreationRef.current;
+      if (!pending || pending.key !== creationKey) {
+        const promise = createServerTableSession({
+          tableId: resolvedTableId,
+          tableCode: validTableCode,
+          uid,
+        });
+        pending = { key: creationKey, promise };
+        sessionCreationRef.current = pending;
+      }
+
+      void pending.promise
+        .then(({ sessionId, epoch }) => {
+          if (cancelled) return;
+          if (sessionCreationRef.current?.key === creationKey) {
+            sessionCreationRef.current = null;
+          }
+          setTableSession({
+            status: 'active',
+            sessionId,
+            tableId: resolvedTableId,
+            tableCode: validTableCode,
+            epoch,
+          });
+          navigate(buildTableSessionPath(validTableCode, sessionId), true);
+        })
+        .catch(() => {
+          if (cancelled) return;
+          if (sessionCreationRef.current?.key === creationKey) {
+            sessionCreationRef.current = null;
+          }
+          setTableSession({
+            status: 'error',
+            message:
+              'Could not verify your table session right now. Please check your connection and try again.',
+          });
+        });
+
+      return () => {
+        cancelled = true;
+      };
+    }
+
+    // URL has ?session=<validSessionId> -> validate against server and monitor real-time changes
+    const targetSessionId = validSessionId;
+    setTableSession((prev) =>
+      prev.status === 'active' &&
+      prev.sessionId === targetSessionId &&
+      prev.tableId === resolvedTableId &&
+      prev.tableCode === validTableCode
+        ? prev
+        : { status: 'initializing' }
+    );
+
+    const sessionRef = doc(db, 'tableSessions', targetSessionId);
+    const stateRef = doc(db, 'tableStates', resolvedTableId);
+
+    let hasSessionSnap = false;
+    let sessionExists = false;
+    let latestSessionData: {
+      sessionId?: unknown;
+      tableId?: unknown;
+      tableCode?: unknown;
+      uid?: unknown;
+      epoch?: unknown;
+      status?: unknown;
+      createdAtMs?: number | null;
+    } | null = null;
+
+    let hasStateSnap = false;
+    let latestEpoch = 1;
+
+    const evaluateCurrent = () => {
+      if (cancelled || !hasSessionSnap || !hasStateSnap) return;
+      const result = evaluateTableSessionValidity({
+        sessionExists,
+        session: latestSessionData,
+        expectedSessionId: targetSessionId,
+        expectedTableId: resolvedTableId,
+        expectedTableCode: validTableCode,
+        expectedUid: uid,
+        currentEpoch: latestEpoch,
+        nowMs: nowMsRef.current,
+      });
+
+      if (result.valid) {
+        setTableSession({
+          status: 'active',
+          sessionId: result.sessionId,
+          tableId: result.tableId,
+          tableCode: validTableCode,
+          epoch: result.epoch,
+        });
+      } else {
+        setCartOpen(false);
+        setTableSession({
+          status: 'expired',
+          message: EXPIRED_TABLE_SESSION_MESSAGE,
+        });
+      }
+    };
+
+    void verifyActiveTableSessionFromServer({
+      sessionId: targetSessionId,
+      tableId: resolvedTableId,
+      tableCode: validTableCode,
+      uid,
+      nowMs: nowMsRef.current,
+    })
+      .then((res) => {
+        if (cancelled) return;
+        if (!res.valid) {
+          setCartOpen(false);
+          setTableSession({
+            status: 'expired',
+            message: EXPIRED_TABLE_SESSION_MESSAGE,
+          });
+        } else {
+          setTableSession({
+            status: 'active',
+            sessionId: res.sessionId,
+            tableId: res.tableId,
+            tableCode: validTableCode,
+            epoch: res.epoch,
+          });
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setTableSession((prev) =>
+            prev.status === 'active'
+              ? prev
+              : {
+                  status: 'error',
+                  message:
+                    'Could not verify your table session. Please check your connection and try again.',
+                }
+          );
+        }
+      });
+
+    const unsubSession = onSnapshot(
+      sessionRef,
+      (snap) => {
+        hasSessionSnap = true;
+        sessionExists = snap.exists();
+        if (snap.exists()) {
+          const d = snap.data();
+          latestSessionData = {
+            sessionId: d.sessionId,
+            tableId: d.tableId,
+            tableCode: d.tableCode,
+            uid: d.uid,
+            epoch: d.epoch,
+            status: d.status,
+            createdAtMs: toDate(d.createdAt as Timestamp | null)?.getTime() ?? null,
+          };
+        } else {
+          latestSessionData = null;
+        }
+        evaluateCurrent();
+      },
+      (err) => {
+        if (cancelled) return;
+        if (isPermissionDeniedError(err)) {
+          setCartOpen(false);
+          setTableSession({
+            status: 'expired',
+            message: EXPIRED_TABLE_SESSION_MESSAGE,
+          });
+          return;
+        }
+        setTableSession((prev) =>
+          prev.status === 'active'
+            ? prev
+            : {
+                status: 'error',
+                message:
+                  'Could not verify your table session. Please check your connection and try again.',
+              }
+        );
+      }
+    );
+
+    const unsubState = onSnapshot(
+      stateRef,
+      (snap) => {
+        hasStateSnap = true;
+        if (snap.exists()) {
+          const ep = Number(snap.data()?.epoch || 1);
+          latestEpoch = Number.isInteger(ep) && ep >= 1 ? ep : 1;
+        } else {
+          latestEpoch = 1;
+        }
+        evaluateCurrent();
+      },
+      () => {
+        // Non-blocking if initial server check succeeded
+      }
+    );
+
+    return () => {
+      cancelled = true;
+      unsubSession();
+      unsubState();
+    };
+  }, [
+    isTableResolved,
+    resolvedTableId,
+    validTableCode,
+    rawSessionParam,
+    validSessionId,
+    authReady,
+    anonLoading,
+    anonError,
+    user?.uid,
+    isOnline,
+    sessionRetryNonce,
+    navigate,
+  ]);
+
+  const isSessionActive = tableSession.status === 'active';
+  const activeSessionId = isSessionActive ? tableSession.sessionId : '';
+
   // Subscribe to menu once table code resolves
   useEffect(() => {
     if (!isFirebaseConfigured || !db || !isTableResolved) {
@@ -561,7 +906,7 @@ export default function CustomerPage() {
 
   // Subscribe directly to Firestore for all orders owned by this customer (source of truth)
   useEffect(() => {
-    if (!isFirebaseConfigured || !db || !resolvedTableId) {
+    if (!isFirebaseConfigured || !db || !resolvedTableId || !isSessionActive) {
       setOrders([]);
       setOrdersLoaded(true);
       setOrdersError(false);
@@ -608,6 +953,7 @@ export default function CustomerPage() {
           id: d.id,
           tableId: String(data.tableId || ''),
           uid: String(data.uid || ''),
+          sessionId: typeof data.sessionId === 'string' ? data.sessionId : undefined,
           items: Array.isArray(data.items) ? (data.items as Order['items']) : [],
           note: String(data.note || ''),
           status: (data.status as Order['status']) || 'new',
@@ -675,6 +1021,7 @@ export default function CustomerPage() {
     };
   }, [
     resolvedTableId,
+    isSessionActive,
     user?.uid,
     authReady,
     anonLoading,
@@ -694,7 +1041,15 @@ export default function CustomerPage() {
 
   // Track whether this customer session already has an unresolved waiter call on this table
   useEffect(() => {
-    if (!isFirebaseConfigured || !db || !resolvedTableId || !authReady || !user?.uid) {
+    if (
+      !isFirebaseConfigured ||
+      !db ||
+      !resolvedTableId ||
+      !isSessionActive ||
+      !activeSessionId ||
+      !authReady ||
+      !user?.uid
+    ) {
       setHasPendingWaiterCall(false);
       return;
     }
@@ -705,7 +1060,11 @@ export default function CustomerPage() {
       (snap) => {
         const pending = snap.docs.some((d) => {
           const data = d.data();
-          return String(data.tableId || '') === resolvedTableId && data.done === false;
+          return (
+            String(data.tableId || '') === resolvedTableId &&
+            data.done === false &&
+            (!data.sessionId || String(data.sessionId) === activeSessionId)
+          );
         });
         setHasPendingWaiterCall(pending);
       },
@@ -715,7 +1074,7 @@ export default function CustomerPage() {
     );
 
     return () => unsub();
-  }, [resolvedTableId, authReady, user?.uid]);
+  }, [resolvedTableId, isSessionActive, activeSessionId, authReady, user?.uid]);
 
   // Subscribe to kitchenOrders status projections for own active unpaid orders on this table
   const activeCustomerOrderIdsKey = useMemo(
@@ -828,7 +1187,14 @@ export default function CustomerPage() {
   const activeUnpaidOrderForWifi = activeOrders[0] || null;
 
   useEffect(() => {
-    if (!isFirebaseConfigured || !db || !user?.uid || !activeUnpaidOrderForWifi || !isTableResolved) {
+    if (
+      !isFirebaseConfigured ||
+      !db ||
+      !user?.uid ||
+      !activeUnpaidOrderForWifi ||
+      !isTableResolved ||
+      !isSessionActive
+    ) {
       return;
     }
     let cancelled = false;
@@ -852,7 +1218,7 @@ export default function CustomerPage() {
     return () => {
       cancelled = true;
     };
-  }, [user?.uid, activeUnpaidOrderForWifi, isTableResolved]);
+  }, [user?.uid, activeUnpaidOrderForWifi, isTableResolved, isSessionActive]);
 
   // Check which served/paid orders already have reviews
   useEffect(() => {
@@ -940,6 +1306,114 @@ export default function CustomerPage() {
     };
   }, [reviews]);
 
+  const firstAvailableMenuItemId = useMemo(
+    () => filteredMenu.find((m) => m.available)?.id ?? null,
+    [filteredMenu]
+  );
+
+  const hasRequestBillButton = useMemo(
+    () => activeOrders.some((o) => o.status !== 'paid' && !o.billRequested),
+    [activeOrders]
+  );
+
+  const tourSteps = useMemo(
+    () =>
+      buildCustomerTourSteps({
+        hasAvailableMenuItem: Boolean(firstAvailableMenuItemId),
+        hasCartItems: cart.length > 0,
+        isViewingOrderHistory: customerView === 'history',
+        hasRequestBillButton,
+        hasLiveOrdersSection: true,
+        tableId: resolvedTableId,
+      }),
+    [firstAvailableMenuItemId, cart.length, customerView, hasRequestBillButton, resolvedTableId]
+  );
+
+  // Show welcome tooltip once for first-time customers after table session and menu are ready
+  useEffect(() => {
+    if (!isTableResolved || !isSessionActive) {
+      setTourStage('idle');
+      return;
+    }
+    if (menuLoading || menuFailed || customerView !== 'main' || hasCheckedWelcomeTourRef.current) {
+      return;
+    }
+    hasCheckedWelcomeTourRef.current = true;
+    if (!hasCompletedCustomerTour()) {
+      setTourStage('welcome');
+    }
+  }, [isTableResolved, isSessionActive, menuLoading, menuFailed, customerView]);
+
+  const enterTourStep = useCallback((targetId: CustomerTourStepId) => {
+    if (targetId === 'checkout') {
+      setCustomerView('main');
+      setNavMenuOpen(false);
+      setCartOpen(true);
+    } else if (targetId === 'order-history') {
+      setCustomerView('main');
+      setCartOpen(false);
+      setNavMenuOpen(true);
+    } else {
+      setCustomerView('main');
+      setCartOpen(false);
+      setNavMenuOpen(false);
+    }
+    setTourStepId(targetId);
+  }, []);
+
+  const handleStartTour = useCallback(() => {
+    if (!isTableResolved || !isSessionActive) return;
+    if (tourAdvanceTimerRef.current) {
+      clearTimeout(tourAdvanceTimerRef.current);
+      tourAdvanceTimerRef.current = null;
+    }
+    setCustomerView('main');
+    setCartOpen(false);
+    setNavMenuOpen(false);
+    setDetailItem(null);
+    setWifiOpen(false);
+    setRatingOrder(null);
+    if (filteredMenu.length === 0 && menuItems.length > 0) {
+      setSearchInput('');
+      setActiveCategory('All');
+      setDietFilter('all');
+      setBestsellerOnly(false);
+    }
+    setTourStepId('menu');
+    setTourStage('active');
+  }, [isTableResolved, isSessionActive, filteredMenu.length, menuItems.length]);
+
+  const handleSkipOrFinishTour = useCallback(() => {
+    if (tourAdvanceTimerRef.current) {
+      clearTimeout(tourAdvanceTimerRef.current);
+      tourAdvanceTimerRef.current = null;
+    }
+    markCustomerTourCompleted();
+    setTourStage('idle');
+    setNavMenuOpen(false);
+    setCartOpen(false);
+    setCustomerView('main');
+  }, []);
+
+  const handleTourNext = useCallback(() => {
+    const idx = tourSteps.findIndex((s) => s.id === tourStepId);
+    if (idx === -1 || idx >= tourSteps.length - 1) {
+      handleSkipOrFinishTour();
+      return;
+    }
+    enterTourStep(tourSteps[idx + 1].id);
+  }, [tourSteps, tourStepId, enterTourStep, handleSkipOrFinishTour]);
+
+  const handleTourBack = useCallback(() => {
+    if (tourStepId === 'order-history' && customerView === 'history') {
+      enterTourStep('order-history');
+      return;
+    }
+    const idx = tourSteps.findIndex((s) => s.id === tourStepId);
+    if (idx <= 0) return;
+    enterTourStep(tourSteps[idx - 1].id);
+  }, [tourSteps, tourStepId, customerView, enterTourStep]);
+
   const updateCart = useCallback(
     (item: MenuItem, delta: number, itemNote?: string) => {
       if (!item.available && delta > 0) return;
@@ -973,6 +1447,22 @@ export default function CustomerPage() {
         };
         return updated;
       });
+      if (
+        delta > 0 &&
+        tourStateRef.current.stage === 'active' &&
+        tourStateRef.current.stepId === 'add-to-cart'
+      ) {
+        if (tourAdvanceTimerRef.current) clearTimeout(tourAdvanceTimerRef.current);
+        tourAdvanceTimerRef.current = setTimeout(() => {
+          tourAdvanceTimerRef.current = null;
+          if (
+            tourStateRef.current.stage === 'active' &&
+            tourStateRef.current.stepId === 'add-to-cart'
+          ) {
+            setTourStepId('cart');
+          }
+        }, 260);
+      }
     },
     [showToast]
   );
@@ -994,7 +1484,18 @@ export default function CustomerPage() {
   );
 
   const handlePlaceOrder = async () => {
-    if (!isTableResolved || !resolvedTableId || cart.length === 0 || placingOrderLockRef.current) {
+    if (tourStateRef.current.stage === 'active') {
+      showToast('Order placement is paused during the guide.');
+      return;
+    }
+    if (
+      !isTableResolved ||
+      !resolvedTableId ||
+      !isSessionActive ||
+      !activeSessionId ||
+      cart.length === 0 ||
+      placingOrderLockRef.current
+    ) {
       return;
     }
 
@@ -1027,6 +1528,21 @@ export default function CustomerPage() {
       if (!activeUser) {
         setFailedOrderBanner(true);
         showToast('Something went wrong, please try again.');
+        return;
+      }
+
+      // Server-side validation of the table session before submitting any order
+      const sessionCheck = await verifyActiveTableSessionFromServer({
+        sessionId: activeSessionId,
+        tableId: resolvedTableId,
+        tableCode: validTableCode,
+        uid: activeUser.uid,
+        nowMs: nowMsRef.current,
+      });
+      if (!sessionCheck.valid) {
+        setCartOpen(false);
+        setTableSession({ status: 'expired', message: EXPIRED_TABLE_SESSION_MESSAGE });
+        showToast(EXPIRED_TABLE_SESSION_MESSAGE);
         return;
       }
 
@@ -1068,6 +1584,7 @@ export default function CustomerPage() {
       batch.set(orderRef, {
         tableId: resolvedTableId,
         uid: activeUser.uid,
+        sessionId: sessionCheck.sessionId,
         items: cleanItems,
         note: combinedNote,
         status: 'new',
@@ -1111,6 +1628,21 @@ export default function CustomerPage() {
       if (pendingIdToClear) {
         pendingOrderIdsRef.current.delete(pendingIdToClear);
       }
+      if (isPermissionDeniedError(err)) {
+        const recheck = await verifyActiveTableSessionFromServer({
+          sessionId: activeSessionId,
+          tableId: resolvedTableId,
+          tableCode: validTableCode,
+          uid: user?.uid || '',
+          nowMs: nowMsRef.current,
+        }).catch(() => null);
+        if (recheck && !recheck.valid) {
+          setCartOpen(false);
+          setTableSession({ status: 'expired', message: EXPIRED_TABLE_SESSION_MESSAGE });
+          showToast(EXPIRED_TABLE_SESSION_MESSAGE);
+          return;
+        }
+      }
       setFailedOrderBanner(true);
       showToast('Something went wrong, please try again.');
       try {
@@ -1125,9 +1657,15 @@ export default function CustomerPage() {
   };
 
   const handleCallWaiter = async () => {
+    if (tourStateRef.current.stage === 'active') {
+      showToast('Waiter call is paused during the guide.');
+      return;
+    }
     if (
       !isTableResolved ||
       !resolvedTableId ||
+      !isSessionActive ||
+      !activeSessionId ||
       waiterCooldownSec > 0 ||
       hasPendingWaiterCall ||
       callingWaiter ||
@@ -1147,9 +1685,22 @@ export default function CustomerPage() {
         showToast('Something went wrong, please try again.');
         return;
       }
+      const sessionCheck = await verifyActiveTableSessionFromServer({
+        sessionId: activeSessionId,
+        tableId: resolvedTableId,
+        tableCode: validTableCode,
+        uid: activeUser.uid,
+        nowMs: nowMsRef.current,
+      });
+      if (!sessionCheck.valid) {
+        setTableSession({ status: 'expired', message: EXPIRED_TABLE_SESSION_MESSAGE });
+        showToast(EXPIRED_TABLE_SESSION_MESSAGE);
+        return;
+      }
       await addDoc(collection(db, 'calls'), {
         tableId: resolvedTableId,
         uid: activeUser.uid,
+        sessionId: sessionCheck.sessionId,
         done: false,
         createdAt: serverTimestamp(),
       });
@@ -1161,6 +1712,20 @@ export default function CustomerPage() {
       setCooldownNonce((n) => n + 1);
       showToast(`Someone will be at Table ${resolvedTableId} shortly.`);
     } catch (err) {
+      if (isPermissionDeniedError(err)) {
+        const recheck = await verifyActiveTableSessionFromServer({
+          sessionId: activeSessionId,
+          tableId: resolvedTableId,
+          tableCode: validTableCode,
+          uid: user?.uid || '',
+          nowMs: nowMsRef.current,
+        }).catch(() => null);
+        if (recheck && !recheck.valid) {
+          setTableSession({ status: 'expired', message: EXPIRED_TABLE_SESSION_MESSAGE });
+          showToast(EXPIRED_TABLE_SESSION_MESSAGE);
+          return;
+        }
+      }
       showToast('Something went wrong, please try again.');
       try {
         handleFirestoreError(err, OperationType.CREATE, 'calls');
@@ -1174,24 +1739,46 @@ export default function CustomerPage() {
   };
 
   const handleRequestBill = async (orderId: string, payMethod: Exclude<PayMethod, ''>) => {
+    if (tourStateRef.current.stage === 'active') {
+      showToast('Bill request is paused during the guide.');
+      throw new Error('Guide preview');
+    }
     if (requestBillLockRef.current) return;
     if (!isOnline) {
       showToast('Offline — please check your connection.');
       throw new Error('Offline');
     }
+    if (!isSessionActive || !activeSessionId || !user?.uid) {
+      setTableSession({ status: 'expired', message: EXPIRED_TABLE_SESSION_MESSAGE });
+      showToast(EXPIRED_TABLE_SESSION_MESSAGE);
+      throw new Error(EXPIRED_TABLE_SESSION_MESSAGE);
+    }
     requestBillLockRef.current = true;
     const prevOrder = orders.find((o) => o.id === orderId);
-    setOrders((prev) =>
-      prev.map((o) =>
-        o.id === orderId ? { ...o, billRequested: true, payMethod } : o
-      )
-    );
-    showToast(
-      payMethod === 'counter'
-        ? 'Bill requested · Pay at counter.'
-        : 'Bill requested · Cash at table.'
-    );
     try {
+      const sessionCheck = await verifyActiveTableSessionFromServer({
+        sessionId: activeSessionId,
+        tableId: resolvedTableId,
+        tableCode: validTableCode,
+        uid: user.uid,
+        nowMs: nowMsRef.current,
+      });
+      if (!sessionCheck.valid) {
+        setTableSession({ status: 'expired', message: EXPIRED_TABLE_SESSION_MESSAGE });
+        showToast(EXPIRED_TABLE_SESSION_MESSAGE);
+        throw new Error(EXPIRED_TABLE_SESSION_MESSAGE);
+      }
+
+      setOrders((prev) =>
+        prev.map((o) =>
+          o.id === orderId ? { ...o, billRequested: true, payMethod } : o
+        )
+      );
+      showToast(
+        payMethod === 'counter'
+          ? 'Bill requested · Pay at counter.'
+          : 'Bill requested · Cash at table.'
+      );
       await updateDoc(doc(db, 'orders', orderId), {
         billRequested: true,
         payMethod,
@@ -1210,7 +1797,23 @@ export default function CustomerPage() {
           )
         );
       }
-      showToast('Something went wrong, please try again.');
+      if (isPermissionDeniedError(err)) {
+        const recheck = await verifyActiveTableSessionFromServer({
+          sessionId: activeSessionId,
+          tableId: resolvedTableId,
+          tableCode: validTableCode,
+          uid: user.uid,
+          nowMs: nowMsRef.current,
+        }).catch(() => null);
+        if (recheck && !recheck.valid) {
+          setTableSession({ status: 'expired', message: EXPIRED_TABLE_SESSION_MESSAGE });
+          showToast(EXPIRED_TABLE_SESSION_MESSAGE);
+          throw err;
+        }
+      }
+      if (!(err instanceof Error && err.message === EXPIRED_TABLE_SESSION_MESSAGE)) {
+        showToast('Something went wrong, please try again.');
+      }
       try {
         handleFirestoreError(err, OperationType.UPDATE, `orders/${orderId}`);
       } catch {
@@ -1346,10 +1949,31 @@ export default function CustomerPage() {
     );
   }
 
-  // Block menu and checkout completely until random table code resolves to an active table
-  if (!isTableResolved) {
-    const isInvalid = tableLookup.status === 'invalid';
-    const canRetry = isInvalid && tableLookup.reason === 'unavailable' && Boolean(validTableCode);
+  // Block menu and checkout completely until random table code resolves AND table session is active
+  if (!isTableResolved || !isSessionActive) {
+    const isCodeInvalid = !isTableResolved && tableLookup.status === 'invalid';
+    const isSessionExpired = isTableResolved && tableSession.status === 'expired';
+    const isSessionError = isTableResolved && tableSession.status === 'error';
+    const isBlocked = isCodeInvalid || isSessionExpired || isSessionError;
+    const canRetry =
+      (isCodeInvalid && tableLookup.reason === 'unavailable' && Boolean(validTableCode)) ||
+      isSessionError;
+
+    const heading = isCodeInvalid
+      ? 'Invalid table QR code'
+      : isSessionExpired
+      ? 'Table session expired'
+      : isSessionError
+      ? 'Could not open table'
+      : 'Opening your table';
+
+    const bodyMessage = isCodeInvalid
+      ? tableLookup.message
+      : isSessionExpired
+      ? EXPIRED_TABLE_SESSION_MESSAGE
+      : isSessionError
+      ? tableSession.message
+      : 'Matching your QR code to your table so your order goes straight to the kitchen.';
 
     return (
       <div className="min-h-screen flex flex-col bg-white dark:bg-black text-black dark:text-white">
@@ -1368,21 +1992,19 @@ export default function CustomerPage() {
 
             <div className="rounded-[24px] border border-neutral-200 dark:border-neutral-800 bg-neutral-50 dark:bg-neutral-950 p-8 space-y-4">
               <div className="mx-auto h-12 w-12 rounded-full border border-neutral-200 dark:border-neutral-800 bg-white dark:bg-black flex items-center justify-center">
-                {isInvalid ? (
+                {isBlocked ? (
                   <ShieldAlert className="h-5 w-5" strokeWidth={1.6} />
                 ) : (
                   <QrCode className="h-5 w-5 animate-pulse" strokeWidth={1.5} />
                 )}
               </div>
 
-              {isInvalid ? (
+              {isBlocked ? (
                 <div className="space-y-4">
                   <div className="space-y-1.5">
-                    <h2 className="text-lg font-semibold tracking-tight">
-                      Invalid table QR code
-                    </h2>
+                    <h2 className="text-lg font-semibold tracking-tight">{heading}</h2>
                     <p className="text-sm text-neutral-500 dark:text-neutral-400 leading-relaxed">
-                      {tableLookup.message}
+                      {bodyMessage}
                     </p>
                   </div>
 
@@ -1390,7 +2012,13 @@ export default function CustomerPage() {
                     {canRetry && (
                       <button
                         type="button"
-                        onClick={() => setLookupRetryNonce((n) => n + 1)}
+                        onClick={() => {
+                          if (isCodeInvalid) {
+                            setLookupRetryNonce((n) => n + 1);
+                          } else {
+                            setSessionRetryNonce((n) => n + 1);
+                          }
+                        }}
                         className="spring-transition min-h-[42px] px-5 rounded-full bg-black text-white dark:bg-white dark:text-black text-xs font-medium inline-flex items-center gap-1.5 active:scale-[0.98]"
                       >
                         <RefreshCw className="h-3.5 w-3.5" />
@@ -1409,9 +2037,9 @@ export default function CustomerPage() {
                 </div>
               ) : (
                 <div className="space-y-1.5">
-                  <h2 className="text-lg font-semibold tracking-tight">Opening your table</h2>
+                  <h2 className="text-lg font-semibold tracking-tight">{heading}</h2>
                   <p className="text-sm text-neutral-500 dark:text-neutral-400 leading-relaxed">
-                    Matching your QR code to your table so your order goes straight to the kitchen.
+                    {bodyMessage}
                   </p>
                 </div>
               )}
@@ -1498,6 +2126,7 @@ export default function CustomerPage() {
             <div className="flex items-center gap-1 sm:gap-2 shrink-0">
               <button
                 type="button"
+                data-tour="call-waiter-btn"
                 disabled={waiterCooldownSec > 0 || hasPendingWaiterCall || callingWaiter}
                 onClick={() => void handleCallWaiter()}
                 className="spring-transition min-h-[38px] sm:min-h-[40px] px-2.5 sm:px-3.5 rounded-full border border-neutral-200 dark:border-neutral-800 bg-white dark:bg-neutral-950 text-xs font-medium inline-flex items-center gap-1.5 hover:bg-neutral-100 dark:hover:bg-neutral-900 active:scale-95 disabled:opacity-60 whitespace-nowrap"
@@ -1553,7 +2182,20 @@ export default function CustomerPage() {
               <div ref={navMenuRef} className="relative">
                 <button
                   type="button"
-                  onClick={() => setNavMenuOpen((open) => !open)}
+                  data-tour="nav-menu-trigger"
+                  onClick={() =>
+                    setNavMenuOpen((open) => {
+                      const next = !open;
+                      if (
+                        next &&
+                        tourStateRef.current.stage === 'active' &&
+                        tourStateRef.current.stepId === 'menu-trigger'
+                      ) {
+                        setTourStepId('order-history');
+                      }
+                      return next;
+                    })
+                  }
                   aria-label="Open menu"
                   aria-expanded={navMenuOpen}
                   aria-haspopup="menu"
@@ -1606,6 +2248,7 @@ export default function CustomerPage() {
                       <button
                         type="button"
                         role="menuitem"
+                        data-tour="order-history-menuitem"
                         onClick={() => {
                           setCustomerView('history');
                           setNavMenuOpen(false);
@@ -1626,6 +2269,18 @@ export default function CustomerPage() {
                             {orderHistory.length}
                           </span>
                         )}
+                      </button>
+
+                      <div className="my-1 border-t border-neutral-100 dark:border-neutral-900" />
+
+                      <button
+                        type="button"
+                        role="menuitem"
+                        onClick={handleStartTour}
+                        className="w-full min-h-[40px] px-3 rounded-[14px] text-xs font-medium flex items-center gap-2 text-neutral-600 dark:text-neutral-400 hover:bg-neutral-100 dark:hover:bg-neutral-900 hover:text-black dark:hover:text-white transition-colors"
+                      >
+                        <HelpCircle className="h-3.5 w-3.5" />
+                        <span>How to use?</span>
                       </button>
                     </motion.div>
                   )}
@@ -1648,6 +2303,12 @@ export default function CustomerPage() {
             onOpenReview={setRatingOrder}
             onBack={() => {
               setCustomerView('main');
+              if (
+                tourStateRef.current.stage === 'active' &&
+                tourStateRef.current.stepId === 'order-history'
+              ) {
+                setTourStepId('call-waiter');
+              }
               window.scrollTo({ top: 0, behavior: 'smooth' });
             }}
           />
@@ -1697,7 +2358,7 @@ export default function CustomerPage() {
 
             {/* Menu Search, Categories, and Filters */}
         <section aria-label="Menu" className="space-y-5">
-          <div className="space-y-3">
+          <div data-tour="menu-browse" className="space-y-3">
             <div className="relative">
               <Search className="h-4 w-4 text-neutral-400 absolute left-4 top-1/2 -translate-y-1/2 pointer-events-none" />
               <input
@@ -1827,6 +2488,7 @@ export default function CustomerPage() {
                   key={item.id}
                   item={item}
                   staggerIndex={idx}
+                  isTourAddTarget={item.id === firstAvailableMenuItemId}
                   qtyInCart={cartQtyById.get(item.id) || 0}
                   onAdd={updateCart}
                   onOpenDetail={setDetailItem}
@@ -1955,6 +2617,13 @@ export default function CustomerPage() {
         <footer className="pt-6 pb-8 border-t border-neutral-100 dark:border-neutral-900 flex flex-wrap items-center justify-between gap-4 text-xs text-neutral-400">
           <span>{settings.name}</span>
           <div className="flex flex-wrap items-center gap-4">
+            <button
+              type="button"
+              onClick={handleStartTour}
+              className="hover:text-black dark:hover:text-white transition-colors"
+            >
+              How to use?
+            </button>
             <a
               href="/privacy"
               onClick={(e) => {
@@ -1988,7 +2657,15 @@ export default function CustomerPage() {
         <FloatingCartBar
           cart={cart}
           menuMap={menuMap}
-          onOpen={() => setCartOpen(true)}
+          onOpen={() => {
+            setCartOpen(true);
+            if (
+              tourStateRef.current.stage === 'active' &&
+              tourStateRef.current.stepId === 'cart'
+            ) {
+              setTourStepId('checkout');
+            }
+          }}
         />
       )}
 
@@ -2177,6 +2854,28 @@ export default function CustomerPage() {
           </motion.div>
         )}
       </AnimatePresence>
+
+      {/* In-Website Interactive Customer Onboarding Tour */}
+      <WelcomeTourTooltip
+        visible={tourStage === 'welcome' && customerView === 'main' && !cartOpen && !detailItem}
+        restaurantName={settings.name}
+        hasFloatingCartBar={customerView === 'main' && cart.length > 0}
+        onStart={handleStartTour}
+        onSkip={() => {
+          markCustomerTourCompleted();
+          setTourStage('idle');
+        }}
+      />
+
+      <CustomerOnboardingTour
+        active={tourStage === 'active'}
+        steps={tourSteps}
+        currentStepId={tourStepId}
+        onNext={handleTourNext}
+        onBack={handleTourBack}
+        onSkip={handleSkipOrFinishTour}
+        onProtectedTap={(msg) => showToast(msg)}
+      />
     </div>
   );
 }

@@ -5,6 +5,8 @@ export const TABLE_CODE_ALPHABET = 'abcdefghijklmnopqrstuvwxyz0123456789';
 export interface ParsedTableCodeParams {
   rawTableParam: string;
   validTableCode: string;
+  rawSessionParam: string;
+  validSessionId: string;
 }
 
 export function clampNumberOfTables(val: unknown): number {
@@ -19,6 +21,10 @@ export function isValidTableNumberStr(val: string): boolean {
 
 export function isValidTableCode(val: string): boolean {
   return val.length === TABLE_CODE_LENGTH && /^[a-z0-9]{7}$/.test(val);
+}
+
+export function isValidTableSessionId(val: string): boolean {
+  return val.length >= 20 && val.length <= 64 && /^[a-zA-Z0-9_-]+$/.test(val);
 }
 
 /**
@@ -55,12 +61,20 @@ export function extractTableCodeParam(search: string): ParsedTableCodeParams {
   const params = new URLSearchParams(search);
   const rawTableParam = (params.get('table') || '').trim();
   const normalized = rawTableParam.toLowerCase();
+  const rawSessionParam = (params.get('session') || '').trim();
   return {
     rawTableParam,
     validTableCode: isValidTableCode(normalized) ? normalized : '',
+    rawSessionParam,
+    validSessionId: isValidTableSessionId(rawSessionParam) ? rawSessionParam : '',
   };
 }
 
 export function buildTableQrUrl(origin: string, tableCode: string): string {
   return `${origin}/?table=${encodeURIComponent(tableCode)}`;
 }
+
+export function buildTableSessionPath(tableCode: string, sessionId: string): string {
+  return `/?table=${encodeURIComponent(tableCode)}&session=${encodeURIComponent(sessionId)}`;
+}
+

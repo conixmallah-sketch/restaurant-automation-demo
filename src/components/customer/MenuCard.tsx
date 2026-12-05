@@ -23,6 +23,7 @@ interface MenuCardProps {
   item: MenuItem;
   qtyInCart: number;
   staggerIndex?: number;
+  isTourAddTarget?: boolean;
   onAdd: (item: MenuItem, delta: number, itemNote?: string) => void;
   onOpenDetail: (item: MenuItem) => void;
 }
@@ -31,6 +32,7 @@ export const MenuCard = React.memo(function MenuCard({
   item,
   qtyInCart,
   staggerIndex = 0,
+  isTourAddTarget = false,
   onAdd,
   onOpenDetail,
 }: MenuCardProps) {
@@ -132,6 +134,7 @@ export const MenuCard = React.memo(function MenuCard({
               <motion.button
                 key="add"
                 type="button"
+                data-tour={isTourAddTarget ? 'add-to-cart' : undefined}
                 initial={{ opacity: 0, scale: 0.92 }}
                 animate={{ opacity: 1, scale: 1 }}
                 exit={{ opacity: 0, scale: 0.92 }}
@@ -144,6 +147,7 @@ export const MenuCard = React.memo(function MenuCard({
             ) : (
               <motion.div
                 key="stepper"
+                data-tour={isTourAddTarget ? 'add-to-cart' : undefined}
                 initial={{ opacity: 0, scale: 0.92 }}
                 animate={{ opacity: 1, scale: 1 }}
                 exit={{ opacity: 0, scale: 0.92 }}

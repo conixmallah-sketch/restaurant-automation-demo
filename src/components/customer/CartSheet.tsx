@@ -50,6 +50,7 @@ export function FloatingCartBar({
           <div className="max-w-lg mx-auto pb-2 pointer-events-auto">
             <button
               type="button"
+              data-tour="cart-bar"
               onClick={onOpen}
               className="spring-transition w-full min-h-[54px] px-5 rounded-full bg-black text-white dark:bg-white dark:text-black shadow-2xl border border-neutral-800 dark:border-neutral-200 flex items-center justify-between active:scale-[0.98]"
             >
@@ -282,6 +283,7 @@ export function CartModal({
                 )}
                 <button
                   type="button"
+                  data-tour="checkout-button"
                   disabled={submitting || cooldownSec > 0 || hasUnavailable || cart.length > 30}
                   onClick={() => void onPlaceOrder()}
                   className="spring-transition w-full min-h-[50px] rounded-full bg-black text-white dark:bg-white dark:text-black text-sm font-medium active:scale-[0.98] disabled:opacity-45"

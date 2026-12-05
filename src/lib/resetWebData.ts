@@ -349,6 +349,29 @@ async function resetDailyStatsCounters(): Promise<number> {
   return updated;
 }
 
+async function bumpAllTableStateEpochs(): Promise<number> {
+  if (!db) return 0;
+  const snap = await getDocsFromServer(collection(db, 'tableStates'));
+  if (snap.empty) return 0;
+
+  let updated = 0;
+  for (let i = 0; i < snap.docs.length; i += WRITE_BATCH_LIMIT) {
+    const chunk = snap.docs.slice(i, i + WRITE_BATCH_LIMIT);
+    const batch = writeBatch(db);
+    chunk.forEach((d) => {
+      const prevEpoch = Number(d.data()?.epoch || 1);
+      const nextEpoch = Math.max(2, (Number.isInteger(prevEpoch) && prevEpoch >= 1 ? prevEpoch : 1) + 1);
+      batch.update(d.ref, {
+        epoch: nextEpoch,
+        updatedAt: serverTimestamp(),
+      });
+    });
+    await batch.commit();
+    updated += chunk.length;
+  }
+  return updated;
+}
+
 /**
  * Executes a verified, paginated, batched reset of operational restaurant data.
  * Never runs without server-verified owner role and exact confirmation sentence.
@@ -431,6 +454,18 @@ export async function executeOwnerWebDataReset(params: {
           const n = await deleteCollectionPaginated('orders');
           deletedCounts.orders = n;
           return n;
+        },
+      },
+      {
+        target: 'tableSessions',
+        label: 'Deleting & invalidating customer table sessions...',
+        run: async () => {
+          const [deletedSessions, bumpedStates] = await Promise.all([
+            deleteCollectionPaginated('tableSessions'),
+            bumpAllTableStateEpochs(),
+          ]);
+          deletedCounts.tableSessions = deletedSessions;
+          return deletedSessions + bumpedStates;
         },
       },
       {

@@ -394,12 +394,27 @@ describe('TableOrder Firestore Security Rules (5-Role Confidentiality & Integrit
       );
     });
 
-    it('allows atomic order + kitchenOrder + wifiGrant creation and unlocks settings/guestWifi while unpaid', async () => {
+    it('allows atomic order + kitchenOrder + wifiGrant creation with valid tableSession and unlocks settings/guestWifi while unpaid', async () => {
       const anonDb = anonCustomerDb('anon_fresh');
+      const sessionId = 'sess_anon_fresh_t5_123456';
+      await assertSucceeds(
+        setDoc(doc(anonDb, 'tableSessions', sessionId), {
+          sessionId,
+          tableId: '5',
+          tableCode: 'm8q4w6z',
+          uid: 'anon_fresh',
+          epoch: 1,
+          status: 'active',
+          createdAt: serverTimestamp(),
+          closedAt: null,
+        })
+      );
+
       const batch = writeBatch(anonDb);
       batch.set(doc(anonDb, 'orders', 'ord_fresh_1'), {
         tableId: '5',
         uid: 'anon_fresh',
+        sessionId,
         items: [{ id: 'item_1', qty: 1 }],
         note: 'No onion',
         status: 'new',
@@ -433,6 +448,7 @@ describe('TableOrder Firestore Security Rules (5-Role Confidentiality & Integrit
         setDoc(doc(anonDb, 'orders', 'ord_unpaired'), {
           tableId: '5',
           uid: 'anon_fresh',
+          sessionId,
           items: [{ id: 'item_1', qty: 1 }],
           note: '',
           status: 'new',
@@ -450,6 +466,7 @@ describe('TableOrder Firestore Security Rules (5-Role Confidentiality & Integrit
         badBatch.set(doc(anonDb, 'orders', `ord_bad_${badTableId}`), {
           tableId: badTableId,
           uid: 'anon_fresh',
+          sessionId,
           items: [{ id: 'item_1', qty: 1 }],
           note: '',
           status: 'new',
@@ -472,6 +489,7 @@ describe('TableOrder Firestore Security Rules (5-Role Confidentiality & Integrit
           setDoc(doc(anonDb, 'calls', `call_bad_${badTableId}`), {
             tableId: badTableId,
             uid: 'anon_fresh',
+            sessionId,
             done: false,
             createdAt: serverTimestamp(),
           })
@@ -701,11 +719,39 @@ describe('TableOrder Firestore Security Rules (5-Role Confidentiality & Integrit
       const custA = anonCustomerDb('anon_table7_a');
       const custB = anonCustomerDb('anon_table7_b');
       const owner = ownerDb('owner_1');
+      const sessA = 'sess_table7_a_1234567890';
+      const sessB = 'sess_table7_b_1234567890';
+
+      await assertSucceeds(
+        setDoc(doc(custA, 'tableSessions', sessA), {
+          sessionId: sessA,
+          tableId: '7',
+          tableCode: 'p3n7r2x',
+          uid: 'anon_table7_a',
+          epoch: 1,
+          status: 'active',
+          createdAt: serverTimestamp(),
+          closedAt: null,
+        })
+      );
+      await assertSucceeds(
+        setDoc(doc(custB, 'tableSessions', sessB), {
+          sessionId: sessB,
+          tableId: '7',
+          tableCode: 'p3n7r2x',
+          uid: 'anon_table7_b',
+          epoch: 1,
+          status: 'active',
+          createdAt: serverTimestamp(),
+          closedAt: null,
+        })
+      );
 
       const batchA = writeBatch(custA);
       batchA.set(doc(custA, 'orders', 'ord_t7_a'), {
         tableId: '7',
         uid: 'anon_table7_a',
+        sessionId: sessA,
         items: [{ id: 'item_1', qty: 1 }],
         note: 'No chili',
         status: 'new',
@@ -735,6 +781,7 @@ describe('TableOrder Firestore Security Rules (5-Role Confidentiality & Integrit
       batchB.set(doc(custB, 'orders', 'ord_t7_b'), {
         tableId: '7',
         uid: 'anon_table7_b',
+        sessionId: sessB,
         items: [{ id: 'item_1', qty: 2 }],
         note: 'Extra mint',
         status: 'new',
@@ -796,11 +843,39 @@ describe('TableOrder Firestore Security Rules (5-Role Confidentiality & Integrit
       const custA = anonCustomerDb('anon_call_a');
       const custB = anonCustomerDb('anon_call_b');
       const owner = ownerDb('owner_1');
+      const sessCallA = 'sess_call8_a_1234567890';
+      const sessCallB = 'sess_call8_b_1234567890';
+
+      await assertSucceeds(
+        setDoc(doc(custA, 'tableSessions', sessCallA), {
+          sessionId: sessCallA,
+          tableId: '8',
+          tableCode: 't6y9b4c',
+          uid: 'anon_call_a',
+          epoch: 1,
+          status: 'active',
+          createdAt: serverTimestamp(),
+          closedAt: null,
+        })
+      );
+      await assertSucceeds(
+        setDoc(doc(custB, 'tableSessions', sessCallB), {
+          sessionId: sessCallB,
+          tableId: '8',
+          tableCode: 't6y9b4c',
+          uid: 'anon_call_b',
+          epoch: 1,
+          status: 'active',
+          createdAt: serverTimestamp(),
+          closedAt: null,
+        })
+      );
 
       await assertSucceeds(
         setDoc(doc(custA, 'calls', 'call_t8_a'), {
           tableId: '8',
           uid: 'anon_call_a',
+          sessionId: sessCallA,
           done: false,
           createdAt: serverTimestamp(),
         })
@@ -809,6 +884,7 @@ describe('TableOrder Firestore Security Rules (5-Role Confidentiality & Integrit
         setDoc(doc(custB, 'calls', 'call_t8_b'), {
           tableId: '8',
           uid: 'anon_call_b',
+          sessionId: sessCallB,
           done: false,
           createdAt: serverTimestamp(),
         })
@@ -968,6 +1044,228 @@ describe('TableOrder Firestore Security Rules (5-Role Confidentiality & Integrit
       await assertSucceeds(resetBatch.commit());
     });
   });
+
+  describe('8. Server-Validated Table Sessions & Epoch Reset', () => {
+    it('blocks forged sessions, cross-table session reuse, expired TTL, and closed/reset history URLs', async () => {
+      const cust1 = anonCustomerDb('anon_sess_1');
+      const cust2 = anonCustomerDb('anon_sess_2');
+      const owner = ownerDb('owner_1');
+      const sessT1 = 'sess_valid_t1_1234567890';
+
+      // Cannot create a session with mismatched tableCode -> tableId
+      await assertFails(
+        setDoc(doc(cust1, 'tableSessions', 'sess_mismatch_1234567890'), {
+          sessionId: 'sess_mismatch_1234567890',
+          tableId: '2',
+          tableCode: 'hdu1v33', // belongs to Table 1
+          uid: 'anon_sess_1',
+          epoch: 1,
+          status: 'active',
+          createdAt: serverTimestamp(),
+          closedAt: null,
+        })
+      );
+
+      // Valid Table 1 session creation succeeds
+      await assertSucceeds(
+        setDoc(doc(cust1, 'tableSessions', sessT1), {
+          sessionId: sessT1,
+          tableId: '1',
+          tableCode: 'hdu1v33',
+          uid: 'anon_sess_1',
+          epoch: 1,
+          status: 'active',
+          createdAt: serverTimestamp(),
+          closedAt: null,
+        })
+      );
+
+      // Customer cannot place an order on Table 2 using Table 1's sessionId
+      const crossTableBatch = writeBatch(cust1);
+      crossTableBatch.set(doc(cust1, 'orders', 'ord_cross_tbl'), {
+        tableId: '2',
+        uid: 'anon_sess_1',
+        sessionId: sessT1,
+        items: [{ id: 'item_1', qty: 1 }],
+        note: '',
+        status: 'new',
+        payMethod: '',
+        billRequested: false,
+        couponCode: '',
+        createdAt: serverTimestamp(),
+        paidAt: null,
+      });
+      crossTableBatch.set(doc(cust1, 'kitchenOrders', 'ord_cross_tbl'), {
+        orderId: 'ord_cross_tbl',
+        tableId: '2',
+        items: [{ id: 'item_1', qty: 1 }],
+        note: '',
+        status: 'new',
+        createdAt: serverTimestamp(),
+      });
+      await assertFails(crossTableBatch.commit());
+
+      // Customer 2 cannot use Customer 1's sessionId or read Customer 1's session doc
+      await assertFails(getDoc(doc(cust2, 'tableSessions', sessT1)));
+      const hijackBatch = writeBatch(cust2);
+      hijackBatch.set(doc(cust2, 'orders', 'ord_hijack'), {
+        tableId: '1',
+        uid: 'anon_sess_2',
+        sessionId: sessT1,
+        items: [{ id: 'item_1', qty: 1 }],
+        note: '',
+        status: 'new',
+        payMethod: '',
+        billRequested: false,
+        couponCode: '',
+        createdAt: serverTimestamp(),
+        paidAt: null,
+      });
+      hijackBatch.set(doc(cust2, 'kitchenOrders', 'ord_hijack'), {
+        orderId: 'ord_hijack',
+        tableId: '1',
+        items: [{ id: 'item_1', qty: 1 }],
+        note: '',
+        status: 'new',
+        createdAt: serverTimestamp(),
+      });
+      await assertFails(hijackBatch.commit());
+
+      // Customer 1 places a valid order with active session
+      const validOrderBatch = writeBatch(cust1);
+      validOrderBatch.set(doc(cust1, 'orders', 'ord_sess_valid'), {
+        tableId: '1',
+        uid: 'anon_sess_1',
+        sessionId: sessT1,
+        items: [{ id: 'item_1', qty: 1 }],
+        note: '',
+        status: 'new',
+        payMethod: '',
+        billRequested: false,
+        couponCode: '',
+        createdAt: serverTimestamp(),
+        paidAt: null,
+      });
+      validOrderBatch.set(doc(cust1, 'kitchenOrders', 'ord_sess_valid'), {
+        orderId: 'ord_sess_valid',
+        tableId: '1',
+        items: [{ id: 'item_1', qty: 1 }],
+        note: '',
+        status: 'new',
+        createdAt: serverTimestamp(),
+      });
+      await assertSucceeds(validOrderBatch.commit());
+
+      // Customer cannot mutate tableStates or reopen sessions
+      await assertFails(
+        setDoc(doc(cust1, 'tableStates', '1'), {
+          tableId: '1',
+          tableNumber: 1,
+          epoch: 1,
+          updatedAt: serverTimestamp(),
+        })
+      );
+
+      // Owner closes/resets Table 1 session -> increments epoch & marks session closed
+      await assertSucceeds(
+        setDoc(doc(owner, 'tableStates', '1'), {
+          tableId: '1',
+          tableNumber: 1,
+          epoch: 2,
+          updatedAt: serverTimestamp(),
+        })
+      );
+      await assertSucceeds(
+        updateDoc(doc(owner, 'tableSessions', sessT1), {
+          status: 'closed',
+          closedAt: serverTimestamp(),
+        })
+      );
+
+      // Customer cannot reopen the closed session or place new orders/checkouts/calls with it
+      await assertFails(
+        updateDoc(doc(cust1, 'tableSessions', sessT1), {
+          status: 'active',
+          closedAt: null,
+        })
+      );
+      await assertFails(
+        updateDoc(doc(cust1, 'orders', 'ord_sess_valid'), {
+          billRequested: true,
+          payMethod: 'counter',
+        })
+      );
+      await assertFails(
+        setDoc(doc(cust1, 'calls', 'call_after_close'), {
+          tableId: '1',
+          uid: 'anon_sess_1',
+          sessionId: sessT1,
+          done: false,
+          createdAt: serverTimestamp(),
+        })
+      );
+      const staleOrderBatch = writeBatch(cust1);
+      staleOrderBatch.set(doc(cust1, 'orders', 'ord_after_close'), {
+        tableId: '1',
+        uid: 'anon_sess_1',
+        sessionId: sessT1,
+        items: [{ id: 'item_1', qty: 1 }],
+        note: '',
+        status: 'new',
+        payMethod: '',
+        billRequested: false,
+        couponCode: '',
+        createdAt: serverTimestamp(),
+        paidAt: null,
+      });
+      staleOrderBatch.set(doc(cust1, 'kitchenOrders', 'ord_after_close'), {
+        orderId: 'ord_after_close',
+        tableId: '1',
+        items: [{ id: 'item_1', qty: 1 }],
+        note: '',
+        status: 'new',
+        createdAt: serverTimestamp(),
+      });
+      await assertFails(staleOrderBatch.commit());
+
+      // Owner can still settle the order from the closed session
+      await assertSucceeds(
+        updateDoc(doc(owner, 'orders', 'ord_sess_valid'), {
+          status: 'paid',
+          payMethod: 'counter',
+          billRequested: true,
+          paidAt: serverTimestamp(),
+        })
+      );
+
+      // Expired session (> 6 hours old) is also rejected by rules
+      const expiredSessId = 'sess_expired_ttl_1234567';
+      await testEnv.withSecurityRulesDisabled(async (ctx) => {
+        const adminDb = dbOf(ctx);
+        const sevenHoursAgo = Timestamp.fromMillis(Date.now() - 7 * 60 * 60 * 1000);
+        await setDoc(doc(adminDb, 'tableSessions', expiredSessId), {
+          sessionId: expiredSessId,
+          tableId: '1',
+          tableCode: 'hdu1v33',
+          uid: 'anon_sess_1',
+          epoch: 2,
+          status: 'active',
+          createdAt: sevenHoursAgo,
+          closedAt: null,
+        });
+      });
+      await assertFails(
+        setDoc(doc(cust1, 'calls', 'call_expired_ttl'), {
+          tableId: '1',
+          uid: 'anon_sess_1',
+          sessionId: expiredSessId,
+          done: false,
+          createdAt: serverTimestamp(),
+        })
+      );
+    });
+  });
 });
+
 
 

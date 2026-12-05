@@ -2,8 +2,11 @@ import {
   collection,
   doc,
   getDocsFromServer,
+  query,
   runTransaction,
   serverTimestamp,
+  where,
+  writeBatch,
 } from 'firebase/firestore';
 import { db, isFirebaseConfigured } from '../firebase';
 import { logOwnerAction } from './auditLog';
@@ -68,7 +71,11 @@ export async function ensureMissingTableCodes(
 
     const assignedCode = await runTransaction(db, async (tx) => {
       const mappingRef = doc(db, 'tableMappings', tableId);
-      const existingSnap = await tx.get(mappingRef);
+      const stateRef = doc(db, 'tableStates', tableId);
+      const [existingSnap, stateSnap] = await Promise.all([
+        tx.get(mappingRef),
+        tx.get(stateRef),
+      ]);
       const existingData = existingSnap.exists() ? existingSnap.data() : null;
       const oldCode = existingData ? String(existingData.code || '').toLowerCase() : '';
       const existingCreatedAt = existingData?.createdAt ?? null;
@@ -104,6 +111,14 @@ export async function ensureMissingTableCodes(
           createdAt: serverTimestamp(),
           updatedAt: serverTimestamp(),
         });
+        if (!stateSnap.exists()) {
+          tx.set(stateRef, {
+            tableId,
+            tableNumber: tableNum,
+            epoch: 1,
+            updatedAt: serverTimestamp(),
+          });
+        }
         return candidate;
       }
 
@@ -153,11 +168,17 @@ export async function regenerateTableCode(tableNumber: number): Promise<string> 
 
   const nextCode = await runTransaction(db, async (tx) => {
     const mappingRef = doc(db, 'tableMappings', tableId);
-    const mappingSnap = await tx.get(mappingRef);
+    const stateRef = doc(db, 'tableStates', tableId);
+    const [mappingSnap, stateSnap] = await Promise.all([
+      tx.get(mappingRef),
+      tx.get(stateRef),
+    ]);
     const oldCode = mappingSnap.exists()
       ? String(mappingSnap.data()?.code || '').toLowerCase()
       : '';
     const existingCreatedAt = mappingSnap.exists() ? mappingSnap.data()?.createdAt : null;
+    const prevEpoch = stateSnap.exists() ? Number(stateSnap.data()?.epoch || 1) : 1;
+    const nextEpoch = Math.max(2, (Number.isInteger(prevEpoch) && prevEpoch >= 1 ? prevEpoch : 1) + 1);
 
     if (oldCode) usedCodes.add(oldCode);
 
@@ -188,12 +209,36 @@ export async function regenerateTableCode(tableNumber: number): Promise<string> 
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
       });
+      tx.set(stateRef, {
+        tableId,
+        tableNumber: safeNum,
+        epoch: nextEpoch,
+        updatedAt: serverTimestamp(),
+      });
 
       return candidate;
     }
 
     throw new Error(`Could not regenerate a unique code for Table ${tableId}.`);
   });
+
+  // Mark any previously active sessions on this table as closed
+  try {
+    const sessSnap = await getDocsFromServer(
+      query(collection(db, 'tableSessions'), where('tableId', '==', tableId))
+    );
+    const activeDocs = sessSnap.docs.filter((d) => d.data()?.status === 'active');
+    for (let i = 0; i < activeDocs.length; i += 400) {
+      const chunk = activeDocs.slice(i, i + 400);
+      const batch = writeBatch(db);
+      chunk.forEach((d) => {
+        batch.update(d.ref, { status: 'closed', closedAt: serverTimestamp() });
+      });
+      await batch.commit();
+    }
+  } catch {
+    // Epoch increment already invalidated old sessions server-side
+  }
 
   void logOwnerAction(
     'table_code_regenerated',

@@ -6,6 +6,7 @@ export type OwnerAuditAction =
   | 'payment_received'
   | 'payment_undone'
   | 'table_cleared'
+  | 'table_session_closed'
   | 'order_status_updated'
   | 'order_deleted'
   | 'menu_item_created'
