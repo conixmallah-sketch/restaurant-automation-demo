@@ -321,5 +321,31 @@ export const DIRTY_DOZEN_PAYLOADS: AdversarialPayload[] = [
     payload: { status: 'active', closedAt: null },
     expectedResult: 'PERMISSION_DENIED',
   },
+  {
+    name: '27. Customer Rating an Unpaid Served Order',
+    collection: 'reviews',
+    operation: 'create',
+    actor: 'customer',
+    payload: {
+      orderId: 'order_served_unpaid_1',
+      tableId: '1',
+      rating: 5,
+      tags: [],
+      comment: 'Before payment',
+      hidden: false,
+    },
+    expectedResult: 'PERMISSION_DENIED',
+  },
+  {
+    name: '28. Customer Submitting Duplicate or Updated Review for Same Order',
+    collection: 'reviews',
+    operation: 'update',
+    actor: 'customer',
+    payload: {
+      rating: 1,
+      comment: 'Duplicate overwrite',
+    },
+    expectedResult: 'PERMISSION_DENIED',
+  },
 ];
 

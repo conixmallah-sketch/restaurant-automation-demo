@@ -1,5 +1,5 @@
 import React, { useRef, useState } from 'react';
-import { Check, Receipt, RefreshCw, Star } from 'lucide-react';
+import { Check, Receipt, RefreshCw } from 'lucide-react';
 import { AnimatePresence, motion } from 'motion/react';
 import type { MenuItem, Order, PayMethod, RestaurantSettings } from '../../types';
 import {
@@ -22,7 +22,6 @@ export function OrderTracker({
   menuMap,
   settings,
   nowMs,
-  reviewedOrderIds,
   ordersLoaded = false,
   ordersError = false,
   sessionLost = false,
@@ -30,13 +29,11 @@ export function OrderTracker({
   tablePaymentDue = false,
   onRetryOrders,
   onRequestBill,
-  onOpenReview,
 }: {
   orders: Order[];
   menuMap: Map<string, MenuItem>;
   settings: RestaurantSettings;
   nowMs: number;
-  reviewedOrderIds: Set<string>;
   ordersLoaded?: boolean;
   ordersError?: boolean;
   sessionLost?: boolean;
@@ -44,7 +41,6 @@ export function OrderTracker({
   tablePaymentDue?: boolean;
   onRetryOrders?: () => void;
   onRequestBill: (orderId: string, payMethod: Exclude<PayMethod, ''>) => Promise<void>;
-  onOpenReview: (order: Order) => void;
 }) {
   const [billOrder, setBillOrder] = useState<Order | null>(null);
   const [selectedPayMethod, setSelectedPayMethod] = useState<'counter' | 'cash'>('counter');
@@ -171,10 +167,6 @@ export function OrderTracker({
                     STEPS.findIndex((s) => s.key === order.status)
                   );
 
-            const canReview =
-              (order.status === 'served' || order.status === 'paid') &&
-              !reviewedOrderIds.has(order.id);
-
             return (
               <motion.div
                 key={order.id}
@@ -296,7 +288,7 @@ export function OrderTracker({
                 )}
               </div>
 
-              {/* Bill / Payment / Rating actions */}
+              {/* Bill / Payment actions (ratings appear strictly after payment) */}
               <div className="pt-1 flex flex-wrap items-center justify-between gap-2">
                 {order.status === 'paid' ? (
                   <span className="text-xs font-medium text-neutral-500 dark:text-neutral-400">
@@ -327,23 +319,6 @@ export function OrderTracker({
                     <Receipt className="h-3.5 w-3.5" />
                     <span>Request bill</span>
                   </button>
-                )}
-
-                {canReview ? (
-                  <button
-                    type="button"
-                    onClick={() => onOpenReview(order)}
-                    className="spring-transition inline-flex items-center gap-1.5 min-h-[44px] px-4 rounded-full bg-black text-white dark:bg-white dark:text-black text-xs font-medium active:scale-[0.97]"
-                  >
-                    <Star className="h-3.5 w-3.5" />
-                    <span>Rate your meal</span>
-                  </button>
-                ) : (
-                  reviewedOrderIds.has(order.id) && (
-                    <span className="text-xs text-neutral-500 dark:text-neutral-400">
-                      Feedback submitted
-                    </span>
-                  )
                 )}
               </div>
             </motion.div>

@@ -299,7 +299,7 @@
     },
     "/reviews/{orderId}": {
       "schema": { "$ref": "#/entities/PublicReview" },
-      "description": "Public guest reviews without uid or couponCode."
+      "description": "Public guest reviews without uid or couponCode; created once per paid order by the order owner."
     },
     "/reviewRewards/{orderId}": {
       "schema": { "$ref": "#/entities/ReviewReward" },

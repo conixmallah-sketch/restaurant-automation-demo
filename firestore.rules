@@ -762,7 +762,7 @@ service cloud.firestore {
       allow delete: if isSignedIn() && isValidId(callId) && isOwner();
     }
 
-    // Public guest reviews: NO uid and NO couponCode allowed on new documents
+    // Public guest reviews: single review per paid order only; NO uid and NO couponCode allowed
     match /reviews/{orderId} {
       allow get: if isValidId(orderId) && (
         (resource != null && existing().hidden == false) ||
@@ -784,13 +784,7 @@ service cloud.firestore {
         && exists(/databases/$(database)/documents/orders/$(orderId))
         && get(/databases/$(database)/documents/orders/$(orderId)).data.uid == request.auth.uid
         && get(/databases/$(database)/documents/orders/$(orderId)).data.tableId == incoming().tableId
-        && (
-          get(/databases/$(database)/documents/orders/$(orderId)).data.status in ['served', 'paid'] ||
-          (
-            exists(/databases/$(database)/documents/kitchenOrders/$(orderId)) &&
-            get(/databases/$(database)/documents/kitchenOrders/$(orderId)).data.status == 'served'
-          )
-        );
+        && get(/databases/$(database)/documents/orders/$(orderId)).data.status == 'paid';
       allow update: if isSignedIn()
         && isValidId(orderId)
         && isOwner()
@@ -820,7 +814,7 @@ service cloud.firestore {
       allow delete: if isSignedIn() && isValidId(orderId) && isOwner();
     }
 
-    // Private review rewards: restricted strictly to authoring customer and owner
+    // Private review rewards: restricted strictly to authoring customer (paid orders only) and owner
     match /reviewRewards/{orderId} {
       allow get: if isSignedIn() && isValidId(orderId) && (
         isOwner() ||
@@ -849,13 +843,7 @@ service cloud.firestore {
             exists(/databases/$(database)/documents/orders/$(orderId)) &&
             get(/databases/$(database)/documents/orders/$(orderId)).data.uid == request.auth.uid &&
             get(/databases/$(database)/documents/orders/$(orderId)).data.tableId == incoming().tableId &&
-            (
-              get(/databases/$(database)/documents/orders/$(orderId)).data.status in ['served', 'paid'] ||
-              (
-                exists(/databases/$(database)/documents/kitchenOrders/$(orderId)) &&
-                get(/databases/$(database)/documents/kitchenOrders/$(orderId)).data.status == 'served'
-              )
-            )
+            get(/databases/$(database)/documents/orders/$(orderId)).data.status == 'paid'
           )
         );
       allow update: if false;

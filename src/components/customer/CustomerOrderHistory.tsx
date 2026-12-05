@@ -1,9 +1,10 @@
 import React from 'react';
-import { ArrowLeft, Clock, RefreshCw, Star } from 'lucide-react';
+import { ArrowLeft, Clock, RefreshCw } from 'lucide-react';
 import { AnimatePresence, motion } from 'motion/react';
-import type { MenuItem, Order } from '../../types';
+import type { MenuItem, Order, Review } from '../../types';
 import { computeOrderTotal, formatDateTimeShort, formatINR } from '../../lib/utils';
 import { APPLE_EASE } from '../ui/MotionPrimitives';
+import { MealRatingCard } from './MealRatingCard';
 
 function formatOrderStatusLabel(status: Order['status']): string {
   switch (status) {
@@ -24,20 +25,26 @@ function formatOrderStatusLabel(status: Order['status']): string {
 export function CustomerOrderHistory({
   orders,
   menuMap,
-  reviewedOrderIds,
+  reviewsByOrder,
+  rewardCouponsByOrder = {},
+  reviewsLoaded = true,
   ordersLoaded,
   ordersError = false,
+  backLabel = 'Back to Menu',
   onRetryOrders,
-  onOpenReview,
+  onSubmitReview,
   onBack,
 }: {
   orders: Order[];
   menuMap: Map<string, MenuItem>;
-  reviewedOrderIds: Set<string>;
+  reviewsByOrder: Record<string, Review>;
+  rewardCouponsByOrder?: Record<string, string>;
+  reviewsLoaded?: boolean;
   ordersLoaded: boolean;
   ordersError?: boolean;
+  backLabel?: string;
   onRetryOrders?: () => void;
-  onOpenReview: (order: Order) => void;
+  onSubmitReview: (order: Order, rating: number, comment: string) => Promise<void>;
   onBack: () => void;
 }) {
   return (
@@ -60,7 +67,7 @@ export function CustomerOrderHistory({
             className="spring-transition active:scale-95 min-h-[40px] px-3.5 rounded-full border border-neutral-200 dark:border-neutral-800 bg-white dark:bg-neutral-950 text-xs font-medium inline-flex items-center gap-1.5 hover:bg-neutral-100 dark:hover:bg-neutral-900"
           >
             <ArrowLeft className="h-3.5 w-3.5" />
-            <span>Back to Menu</span>
+            <span>{backLabel}</span>
           </button>
 
           <div>
@@ -119,7 +126,7 @@ export function CustomerOrderHistory({
             onClick={onBack}
             className="spring-transition active:scale-[0.98] min-h-[42px] px-5 rounded-full bg-black text-white dark:bg-white dark:text-black text-xs font-medium"
           >
-            Browse Menu
+            {backLabel === 'Back to Menu' ? 'Browse Menu' : 'Back'}
           </button>
         </div>
       ) : (
@@ -127,7 +134,6 @@ export function CustomerOrderHistory({
           <AnimatePresence initial={false}>
             {orders.map((order) => {
               const { lines, total } = computeOrderTotal(order.items, menuMap);
-              const hasReviewed = reviewedOrderIds.has(order.id);
               const orderDateLabel = formatDateTimeShort(order.createdAt || order.paidAt);
               const statusLabel = formatOrderStatusLabel(order.status);
 
@@ -190,29 +196,24 @@ export function CustomerOrderHistory({
                     )}
                   </div>
 
-                  <div className="border-t border-neutral-200/80 dark:border-neutral-800/80 pt-3 flex flex-wrap items-center justify-between gap-2">
-                    <div className="text-xs text-neutral-500 dark:text-neutral-400 tabular-nums">
-                      Total paid:{' '}
-                      <span className="font-semibold text-black dark:text-white">
-                        {formatINR(total)}
-                      </span>
-                    </div>
-
-                    {!hasReviewed ? (
-                      <button
-                        type="button"
-                        onClick={() => onOpenReview(order)}
-                        className="spring-transition inline-flex items-center gap-1.5 min-h-[38px] px-3.5 rounded-full bg-black text-white dark:bg-white dark:text-black text-xs font-medium active:scale-[0.97]"
-                      >
-                        <Star className="h-3.5 w-3.5" />
-                        <span>Rate your meal</span>
-                      </button>
-                    ) : (
-                      <span className="text-xs text-neutral-500 dark:text-neutral-400">
-                        Feedback submitted
-                      </span>
-                    )}
+                  <div className="border-t border-neutral-200/80 dark:border-neutral-800/80 pt-3 flex items-center justify-between gap-2 text-xs text-neutral-500 dark:text-neutral-400 tabular-nums">
+                    <span>Total paid</span>
+                    <span className="font-semibold text-black dark:text-white">
+                      {formatINR(total)}
+                    </span>
                   </div>
+
+                  {/* Inline Post-Payment Meal Rating & Review */}
+                  {order.status === 'paid' && (
+                    <MealRatingCard
+                      order={order}
+                      review={reviewsByOrder[order.id]}
+                      rewardCoupon={rewardCouponsByOrder[order.id]}
+                      reviewsLoaded={reviewsLoaded}
+                      variant="embedded"
+                      onSubmitReview={onSubmitReview}
+                    />
+                  )}
                 </motion.article>
               );
             })}

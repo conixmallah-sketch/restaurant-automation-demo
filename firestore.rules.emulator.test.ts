@@ -229,6 +229,20 @@ async function seedBaselineData() {
       grantedAt: now,
     });
 
+    // Unreviewed paid order owned by anon_cust_1 (used for post-payment review tests)
+    await setDoc(doc(adminDb, 'orders', 'ord_anon_paid'), {
+      tableId: '1',
+      uid: 'anon_cust_1',
+      items: [{ id: 'item_1', qty: 1 }],
+      note: '',
+      status: 'paid',
+      payMethod: 'counter',
+      billRequested: true,
+      couponCode: '',
+      createdAt: now,
+      paidAt: now,
+    });
+
     // Public review (sanitized) + private reviewReward + hidden review
     await setDoc(doc(adminDb, 'reviews', 'ord_paid_1'), {
       orderId: 'ord_paid_1',
@@ -497,7 +511,7 @@ describe('TableOrder Firestore Security Rules (5-Role Confidentiality & Integrit
       }
     });
 
-    it('blocks cross-customer snooping and allows atomic public review (no uid/couponCode) + private reviewReward', async () => {
+    it('blocks unpaid reviews, cross-customer reviews, duplicate reviews, and allows one atomic post-payment review + reviewReward', async () => {
       const cust1 = anonCustomerDb('anon_cust_1');
       const cust2 = anonCustomerDb('anon_cust_2');
 
@@ -506,10 +520,47 @@ describe('TableOrder Firestore Security Rules (5-Role Confidentiality & Integrit
       await assertFails(getDoc(doc(cust2, 'kitchenOrders', 'ord_anon_served')));
       await assertFails(getDoc(doc(cust1, 'reviewRewards', 'ord_paid_1')));
 
-      // Rejects writing uid or couponCode onto public reviews/{orderId}
+      // Rejects rating an unpaid (served) or pending (new) order
       await assertFails(
         setDoc(doc(cust1, 'reviews', 'ord_anon_served'), {
           orderId: 'ord_anon_served',
+          tableId: '1',
+          rating: 5,
+          tags: [],
+          comment: 'Served but unpaid',
+          hidden: false,
+          createdAt: serverTimestamp(),
+        })
+      );
+      await assertFails(
+        setDoc(doc(cust2, 'reviews', 'ord_anon_new'), {
+          orderId: 'ord_anon_new',
+          tableId: '2',
+          rating: 4,
+          tags: [],
+          comment: 'Still new',
+          hidden: false,
+          createdAt: serverTimestamp(),
+        })
+      );
+
+      // Rejects rating another customer's paid order
+      await assertFails(
+        setDoc(doc(cust2, 'reviews', 'ord_anon_paid'), {
+          orderId: 'ord_anon_paid',
+          tableId: '1',
+          rating: 1,
+          tags: [],
+          comment: 'Not my order',
+          hidden: false,
+          createdAt: serverTimestamp(),
+        })
+      );
+
+      // Rejects writing uid or couponCode onto public reviews/{orderId}
+      await assertFails(
+        setDoc(doc(cust1, 'reviews', 'ord_anon_paid'), {
+          orderId: 'ord_anon_paid',
           uid: 'anon_cust_1',
           tableId: '1',
           rating: 5,
@@ -521,25 +572,44 @@ describe('TableOrder Firestore Security Rules (5-Role Confidentiality & Integrit
         })
       );
 
-      // Allows atomic public review (sanitized) + private reviewReward
+      // Allows atomic public review (sanitized) + private reviewReward strictly after payment
       const revBatch = writeBatch(cust1);
-      revBatch.set(doc(cust1, 'reviews', 'ord_anon_served'), {
-        orderId: 'ord_anon_served',
+      revBatch.set(doc(cust1, 'reviews', 'ord_anon_paid'), {
+        orderId: 'ord_anon_paid',
         tableId: '1',
         rating: 5,
-        tags: ['Fast'],
+        tags: [],
         comment: 'Delicious!',
         hidden: false,
         createdAt: serverTimestamp(),
       });
-      revBatch.set(doc(cust1, 'reviewRewards', 'ord_anon_served'), {
-        orderId: 'ord_anon_served',
+      revBatch.set(doc(cust1, 'reviewRewards', 'ord_anon_paid'), {
+        orderId: 'ord_anon_paid',
         uid: 'anon_cust_1',
         tableId: '1',
         couponCode: 'TO-5511',
         createdAt: serverTimestamp(),
       });
       await assertSucceeds(revBatch.commit());
+
+      // Rejects duplicate review / update on the same paid order
+      await assertFails(
+        setDoc(doc(cust1, 'reviews', 'ord_anon_paid'), {
+          orderId: 'ord_anon_paid',
+          tableId: '1',
+          rating: 2,
+          tags: [],
+          comment: 'Second try',
+          hidden: false,
+          createdAt: serverTimestamp(),
+        })
+      );
+      await assertFails(
+        updateDoc(doc(cust1, 'reviews', 'ord_anon_paid'), {
+          rating: 2,
+          comment: 'Updated',
+        })
+      );
     });
   });
 

@@ -48,6 +48,10 @@ import {
 } from '../lib/qrParams';
 import { useRouter } from '../lib/router';
 import {
+  selectPostPaymentOrders,
+  validateRatingSubmission,
+} from '../lib/reviews';
+import {
   createServerTableSession,
   evaluateTableSessionValidity,
   EXPIRED_TABLE_SESSION_MESSAGE,
@@ -55,6 +59,7 @@ import {
   verifyActiveTableSessionFromServer,
 } from '../lib/tableSessions';
 import {
+  computeOrderTotal,
   generateCouponCode,
   isValidGoogleMapsUrl,
   isValidGoogleReviewUrl,
@@ -84,7 +89,7 @@ import { ItemDetailSheet, MenuCard } from '../components/customer/MenuCard';
 import { CartModal, FloatingCartBar } from '../components/customer/CartSheet';
 import { OrderTracker } from '../components/customer/OrderTracker';
 import { CustomerOrderHistory } from '../components/customer/CustomerOrderHistory';
-import { OrderReviewModal } from '../components/customer/OrderReviewModal';
+import { MealRatingCard } from '../components/customer/MealRatingCard';
 import {
   CustomerOnboardingTour,
   WelcomeTourTooltip,
@@ -235,7 +240,11 @@ export default function CustomerPage() {
   const [reviews, setReviews] = useState<Review[]>([]);
   const [orders, setOrders] = useState<Order[]>([]);
   const [kitchenStatuses, setKitchenStatuses] = useState<Record<string, Order['status']>>({});
-  const [reviewedOrderIds, setReviewedOrderIds] = useState<Set<string>>(new Set());
+  const [reviewsByOrder, setReviewsByOrder] = useState<Record<string, Review>>({});
+  const [rewardCouponsByOrder, setRewardCouponsByOrder] = useState<Record<string, string>>({});
+  const [reviewsLoaded, setReviewsLoaded] = useState(false);
+  const [promotedPaidOrderIds, setPromotedPaidOrderIds] = useState<string[]>([]);
+  const [expiredHistoryOpen, setExpiredHistoryOpen] = useState(false);
 
   // Search & Filters
   const [searchInput, setSearchInput] = useState('');
@@ -250,7 +259,6 @@ export default function CustomerPage() {
   const [couponInput, setCouponInput] = useState('');
   const [cartOpen, setCartOpen] = useState(false);
   const [detailItem, setDetailItem] = useState<MenuItem | null>(null);
-  const [ratingOrder, setRatingOrder] = useState<Order | null>(null);
   const [wifiOpen, setWifiOpen] = useState(false);
   const [copiedWifi, setCopiedWifi] = useState(false);
 
@@ -275,6 +283,9 @@ export default function CustomerPage() {
   const prevStatusesRef = useRef<Map<string, Order['status']>>(new Map());
   const initialOrdersLoadedRef = useRef(false);
   const pendingOrderIdsRef = useRef<Set<string>>(new Set());
+  const checkedReviewIdsRef = useRef<Set<string>>(new Set());
+  const checkedRewardIdsRef = useRef<Set<string>>(new Set());
+  const knownSessionIdsRef = useRef<Set<string>>(new Set());
   const placingOrderLockRef = useRef(false);
   const callWaiterLockRef = useRef(false);
   const requestBillLockRef = useRef(false);
@@ -304,8 +315,19 @@ export default function CustomerPage() {
   // Reset view when QR table code changes
   useEffect(() => {
     setCustomerView('main');
+    setExpiredHistoryOpen(false);
     setNavMenuOpen(false);
   }, [validTableCode]);
+
+  // Reset cached review lookups if Firebase user changes
+  useEffect(() => {
+    checkedReviewIdsRef.current = new Set();
+    checkedRewardIdsRef.current = new Set();
+    setReviewsByOrder({});
+    setRewardCouponsByOrder({});
+    setReviewsLoaded(false);
+    setPromotedPaidOrderIds([]);
+  }, [user?.uid]);
 
   // Clean up pending tour timers
   useEffect(() => {
@@ -371,7 +393,10 @@ export default function CustomerPage() {
       setOrderNote('');
       setCouponInput('');
       setKitchenStatuses({});
-      setReviewedOrderIds(new Set());
+      checkedReviewIdsRef.current = new Set();
+      checkedRewardIdsRef.current = new Set();
+      setReviewsByOrder({});
+      setRewardCouponsByOrder({});
       prevStatusesRef.current = new Map();
       initialOrdersLoadedRef.current = false;
       pendingOrderIdsRef.current.clear();
@@ -814,6 +839,12 @@ export default function CustomerPage() {
   const isSessionActive = tableSession.status === 'active';
   const activeSessionId = isSessionActive ? tableSession.sessionId : '';
 
+  // Track session IDs observed during this visit so newly paid orders stay available to rate even after payment closes the session
+  useEffect(() => {
+    if (activeSessionId) knownSessionIdsRef.current.add(activeSessionId);
+    if (validSessionId) knownSessionIdsRef.current.add(validSessionId);
+  }, [activeSessionId, validSessionId]);
+
   // Subscribe to menu once table code resolves
   useEffect(() => {
     if (!isFirebaseConfigured || !db || !isTableResolved) {
@@ -906,7 +937,7 @@ export default function CustomerPage() {
 
   // Subscribe directly to Firestore for all orders owned by this customer (source of truth)
   useEffect(() => {
-    if (!isFirebaseConfigured || !db || !resolvedTableId || !isSessionActive) {
+    if (!isFirebaseConfigured || !db || !isTableResolved || !resolvedTableId) {
       setOrders([]);
       setOrdersLoaded(true);
       setOrdersError(false);
@@ -1020,8 +1051,8 @@ export default function CustomerPage() {
       unsub();
     };
   }, [
+    isTableResolved,
     resolvedTableId,
-    isSessionActive,
     user?.uid,
     authReady,
     anonLoading,
@@ -1141,10 +1172,11 @@ export default function CustomerPage() {
     [effectiveOrders, resolvedTableId]
   );
 
-  // Trigger ready/served banners, sound, and done timestamps from merged effectiveOrders
+  // Trigger ready/served banners, sound, done timestamps, and post-payment tracking from merged effectiveOrders
   useEffect(() => {
     if (!resolvedTableId || !ordersLoaded || !user?.uid) return;
     const snapNow = nowMsRef.current;
+    const newlyPaidIds: string[] = [];
 
     effectiveOrders.forEach((order) => {
       const prev = prevStatusesRef.current.get(order.id);
@@ -1154,6 +1186,9 @@ export default function CustomerPage() {
         (order.status === 'ready' || order.status === 'served' || order.status === 'paid')
       ) {
         recordOrderDoneTime(order.id, snapNow);
+      }
+      if (prev && prev !== 'paid' && order.status === 'paid') {
+        newlyPaidIds.push(order.id);
       }
       if (
         initialOrdersLoadedRef.current &&
@@ -1173,6 +1208,20 @@ export default function CustomerPage() {
         }
       }
     });
+
+    if (newlyPaidIds.length > 0) {
+      setPromotedPaidOrderIds((prev) => {
+        const merged = new Set(prev);
+        let changed = false;
+        newlyPaidIds.forEach((id) => {
+          if (!merged.has(id)) {
+            merged.add(id);
+            changed = true;
+          }
+        });
+        return changed ? Array.from(merged) : prev;
+      });
+    }
 
     if (!initialOrdersLoadedRef.current) {
       initialOrdersLoadedRef.current = true;
@@ -1220,40 +1269,131 @@ export default function CustomerPage() {
     };
   }, [user?.uid, activeUnpaidOrderForWifi, isTableResolved, isSessionActive]);
 
-  // Check which served/paid orders already have reviews
+  const reviewsByOrderRef = useRef(reviewsByOrder);
+  reviewsByOrderRef.current = reviewsByOrder;
+
+  // Hydrate persisted ratings & written reviews strictly for the customer's paid orders
   useEffect(() => {
-    if (!isFirebaseConfigured || !db || effectiveOrders.length === 0) return;
-    const eligible = effectiveOrders.filter((o) => o.status === 'served' || o.status === 'paid');
-    if (eligible.length === 0) return;
+    if (!isFirebaseConfigured || !db || !ordersLoaded) return;
+
+    const paidOrders = effectiveOrders.filter((o) => o.status === 'paid');
+    if (paidOrders.length === 0) {
+      setReviewsLoaded(true);
+      return;
+    }
+
+    const paidIds = new Set(paidOrders.map((o) => o.id));
+    const currentReviews = { ...reviewsByOrderRef.current };
+    const matchedFromPublic: Record<string, Review> = {};
+    reviews.forEach((rev) => {
+      if (paidIds.has(rev.id) && !currentReviews[rev.id]) {
+        currentReviews[rev.id] = rev;
+        matchedFromPublic[rev.id] = rev;
+        checkedReviewIdsRef.current.add(rev.id);
+      }
+    });
+
+    if (Object.keys(matchedFromPublic).length > 0) {
+      setReviewsByOrder((prev) => ({ ...prev, ...matchedFromPublic }));
+    }
+
+    const pendingReviews = paidOrders.filter(
+      (o) => !checkedReviewIdsRef.current.has(o.id)
+    );
+    const pendingRewards = paidOrders.filter(
+      (o) =>
+        Boolean(currentReviews[o.id]) &&
+        !checkedRewardIdsRef.current.has(o.id)
+    );
+
+    if (pendingReviews.length === 0 && pendingRewards.length === 0) {
+      setReviewsLoaded(true);
+      return;
+    }
 
     let cancelled = false;
     void (async () => {
-      const checked = new Set<string>();
+      const loadedReviews: Record<string, Review> = {};
+      const loadedCoupons: Record<string, string> = {};
+
       await Promise.all(
-        eligible.map(async (order) => {
+        pendingReviews.map(async (order) => {
+          checkedReviewIdsRef.current.add(order.id);
           try {
             const snap = await getDoc(doc(db, 'reviews', order.id));
             if (snap.exists()) {
-              checked.add(order.id);
+              const data = snap.data();
+              loadedReviews[order.id] = {
+                id: snap.id,
+                orderId: String(data.orderId || snap.id),
+                tableId: String(data.tableId || order.tableId),
+                rating: Number(data.rating || 5),
+                tags: Array.isArray(data.tags) ? data.tags.map(String) : [],
+                comment: String(data.comment || ''),
+                couponCode: data.couponCode ? String(data.couponCode) : undefined,
+                hidden: Boolean(data.hidden),
+                createdAt: (data.createdAt as Timestamp | null) ?? null,
+              };
             }
           } catch {
-            // Ignore read issues on individual review check
+            // Allow retrying on subsequent check if transient network failure occurred
+            checkedReviewIdsRef.current.delete(order.id);
           }
         })
       );
-      if (!cancelled && checked.size > 0) {
-        setReviewedOrderIds((prev) => {
-          const merged = new Set(prev);
-          checked.forEach((id) => merged.add(id));
-          return merged;
-        });
+
+      const ordersNeedingRewardLookup = paidOrders.filter(
+        (o) =>
+          (Boolean(loadedReviews[o.id]) || Boolean(currentReviews[o.id])) &&
+          !checkedRewardIdsRef.current.has(o.id)
+      );
+
+      await Promise.all(
+        ordersNeedingRewardLookup.map(async (order) => {
+          checkedRewardIdsRef.current.add(order.id);
+          try {
+            const rewardSnap = await getDoc(doc(db, 'reviewRewards', order.id));
+            if (rewardSnap.exists()) {
+              const code = String(rewardSnap.data()?.couponCode || '').trim();
+              if (code) {
+                loadedCoupons[order.id] = code;
+              }
+            }
+          } catch {
+            // Non-blocking: review itself remains hydrated
+          }
+        })
+      );
+
+      if (cancelled) return;
+
+      if (Object.keys(loadedReviews).length > 0) {
+        setReviewsByOrder((prev) => ({ ...prev, ...loadedReviews }));
       }
+      if (Object.keys(loadedCoupons).length > 0) {
+        setRewardCouponsByOrder((prev) => ({ ...prev, ...loadedCoupons }));
+      }
+      setReviewsLoaded(true);
     })();
 
     return () => {
       cancelled = true;
     };
-  }, [effectiveOrders]);
+  }, [effectiveOrders, ordersLoaded, reviews]);
+
+  const postPaymentOrders = useMemo(
+    () =>
+      selectPostPaymentOrders({
+        orderHistory,
+        sessionIds: [
+          activeSessionId,
+          validSessionId,
+          ...Array.from(knownSessionIdsRef.current),
+        ],
+        promotedOrderIds: new Set(promotedPaidOrderIds),
+      }),
+    [orderHistory, activeSessionId, validSessionId, promotedPaidOrderIds]
+  );
 
   const menuMap = useMemo(() => {
     const map = new Map<string, MenuItem>();
@@ -1372,7 +1512,6 @@ export default function CustomerPage() {
     setNavMenuOpen(false);
     setDetailItem(null);
     setWifiOpen(false);
-    setRatingOrder(null);
     if (filteredMenu.length === 0 && menuItems.length > 0) {
       setSearchInput('');
       setActiveCategory('All');
@@ -1828,26 +1967,37 @@ export default function CustomerPage() {
   const handleSubmitReview = async (
     order: Order,
     rating: number,
-    tags: string[],
     comment: string
-  ): Promise<string> => {
+  ): Promise<void> => {
     if (!isOnline) {
       showToast('Offline — please check your connection.');
-      throw new Error('Offline');
+      throw new Error('Offline — please check your connection.');
     }
     const activeUser = user || (await ensureAnonymousCustomer());
-    if (!activeUser) {
-      throw new Error('Could not submit review.');
+    const validation = validateRatingSubmission({
+      order,
+      actorUid: activeUser?.uid,
+      existingReview: reviewsByOrder[order.id],
+      rating,
+      comment,
+    });
+    if (!validation.valid || !activeUser) {
+      const msg = validation.valid
+        ? 'Could not submit your rating right now.'
+        : validation.message;
+      showToast(msg);
+      throw new Error(msg);
     }
+
     const couponCode = generateCouponCode();
     try {
       const batch = writeBatch(db);
       batch.set(doc(db, 'reviews', order.id), {
         orderId: order.id,
         tableId: order.tableId,
-        rating,
-        tags: tags.slice(0, 5),
-        comment: sanitizeText(comment, 300),
+        rating: validation.rating,
+        tags: [],
+        comment: validation.comment,
         hidden: false,
         createdAt: serverTimestamp(),
       });
@@ -1859,11 +2009,62 @@ export default function CustomerPage() {
         createdAt: serverTimestamp(),
       });
       await batch.commit();
-      setReviewedOrderIds((prev) => new Set(prev).add(order.id));
-      return couponCode;
+
+      checkedReviewIdsRef.current.add(order.id);
+      checkedRewardIdsRef.current.add(order.id);
+      setReviewsByOrder((prev) => ({
+        ...prev,
+        [order.id]: {
+          id: order.id,
+          orderId: order.id,
+          tableId: order.tableId,
+          rating: validation.rating,
+          tags: [],
+          comment: validation.comment,
+          hidden: false,
+          createdAt: null,
+        },
+      }));
+      setRewardCouponsByOrder((prev) => ({
+        ...prev,
+        [order.id]: couponCode,
+      }));
+      showToast('Thank you for rating your meal.');
     } catch (err) {
-      showToast('Something went wrong, please try again.');
-      handleFirestoreError(err, OperationType.CREATE, `reviews/${order.id}`);
+      // Check if another tab/device already wrote a single review for this order
+      try {
+        const existingSnap = await getDocFromServer(doc(db, 'reviews', order.id));
+        if (existingSnap.exists()) {
+          const data = existingSnap.data();
+          checkedReviewIdsRef.current.add(order.id);
+          setReviewsByOrder((prev) => ({
+            ...prev,
+            [order.id]: {
+              id: existingSnap.id,
+              orderId: String(data.orderId || existingSnap.id),
+              tableId: String(data.tableId || order.tableId),
+              rating: Number(data.rating || validation.rating),
+              tags: Array.isArray(data.tags) ? data.tags.map(String) : [],
+              comment: String(data.comment || ''),
+              couponCode: data.couponCode ? String(data.couponCode) : undefined,
+              hidden: Boolean(data.hidden),
+              createdAt: (data.createdAt as Timestamp | null) ?? null,
+            },
+          }));
+          showToast('You have already rated this meal.');
+          return;
+        }
+      } catch {
+        // Proceed with error handling
+      }
+
+      showToast('Could not submit your rating right now.');
+      try {
+        handleFirestoreError(err, OperationType.CREATE, `reviews/${order.id}`);
+      } catch {
+        // Structured error logged
+      }
+      throw new Error('Could not submit your rating right now. Please try again.');
     }
   };
 
@@ -1975,14 +2176,21 @@ export default function CustomerPage() {
       ? tableSession.message
       : 'Matching your QR code to your table so your order goes straight to the kitchen.';
 
+    const showPostPaymentExpiredContent =
+      isSessionExpired && Boolean(user?.uid) && orderHistory.length > 0;
+
     return (
       <div className="min-h-screen flex flex-col bg-white dark:bg-black text-black dark:text-white">
         <OfflineBanner />
         <div className="px-4 pt-4 flex justify-end pt-safe">
           <ThemeToggle compact />
         </div>
-        <main className="flex-1 flex flex-col items-center justify-center px-6 py-12 text-center">
-          <div className="max-w-md w-full space-y-6">
+        <main
+          className={`flex-1 flex flex-col items-center px-4 sm:px-6 py-8 sm:py-12 ${
+            showPostPaymentExpiredContent ? 'justify-start' : 'justify-center'
+          }`}
+        >
+          <div className="max-w-md w-full space-y-6 text-center">
             <div className="flex justify-center">
               <BrandLogo logoDataUrl={settings.logoDataUrl} name={settings.name} size="lg" />
             </div>
@@ -2045,6 +2253,68 @@ export default function CustomerPage() {
               )}
             </div>
           </div>
+
+          {showPostPaymentExpiredContent && (
+            <div className="max-w-3xl w-full mt-8 space-y-6 text-left">
+              {expiredHistoryOpen ? (
+                <CustomerOrderHistory
+                  orders={orderHistory}
+                  menuMap={menuMap}
+                  reviewsByOrder={reviewsByOrder}
+                  rewardCouponsByOrder={rewardCouponsByOrder}
+                  reviewsLoaded={reviewsLoaded}
+                  ordersLoaded={ordersLoaded}
+                  ordersError={ordersError}
+                  backLabel="Back"
+                  onRetryOrders={handleRetryOrders}
+                  onSubmitReview={handleSubmitReview}
+                  onBack={() => setExpiredHistoryOpen(false)}
+                />
+              ) : (
+                <>
+                  {postPaymentOrders.length > 0 && (
+                    <section aria-label="Rate Your Meal" className="space-y-3">
+                      <div className="flex items-center justify-between gap-2">
+                        <div>
+                          <h2 className="text-base font-semibold tracking-tight">
+                            Post-Payment Feedback
+                          </h2>
+                          <p className="text-xs text-neutral-500 dark:text-neutral-400">
+                            Your meal has been marked paid. Thank you for dining with us.
+                          </p>
+                        </div>
+                      </div>
+                      <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                        {postPaymentOrders.map((order) => (
+                          <MealRatingCard
+                            key={order.id}
+                            order={order}
+                            review={reviewsByOrder[order.id]}
+                            rewardCoupon={rewardCouponsByOrder[order.id]}
+                            reviewsLoaded={reviewsLoaded}
+                            variant="standalone"
+                            totalAmount={computeOrderTotal(order.items, menuMap).total}
+                            onSubmitReview={handleSubmitReview}
+                          />
+                        ))}
+                      </div>
+                    </section>
+                  )}
+
+                  <div className="flex justify-center pt-1">
+                    <button
+                      type="button"
+                      onClick={() => setExpiredHistoryOpen(true)}
+                      className="spring-transition min-h-[40px] px-4 rounded-full border border-neutral-200 dark:border-neutral-800 text-xs font-medium inline-flex items-center gap-1.5 text-neutral-700 dark:text-neutral-300 hover:bg-neutral-100 dark:hover:bg-neutral-900"
+                    >
+                      <Clock className="h-3.5 w-3.5" />
+                      <span>Order History ({orderHistory.length})</span>
+                    </button>
+                  </div>
+                </>
+              )}
+            </div>
+          )}
         </main>
       </div>
     );
@@ -2296,11 +2566,13 @@ export default function CustomerPage() {
           <CustomerOrderHistory
             orders={orderHistory}
             menuMap={menuMap}
-            reviewedOrderIds={reviewedOrderIds}
+            reviewsByOrder={reviewsByOrder}
+            rewardCouponsByOrder={rewardCouponsByOrder}
+            reviewsLoaded={reviewsLoaded}
             ordersLoaded={ordersLoaded}
             ordersError={ordersError}
             onRetryOrders={handleRetryOrders}
-            onOpenReview={setRatingOrder}
+            onSubmitReview={handleSubmitReview}
             onBack={() => {
               setCustomerView('main');
               if (
@@ -2345,7 +2617,6 @@ export default function CustomerPage() {
               menuMap={menuMap}
               settings={settings}
               nowMs={nowMs}
-              reviewedOrderIds={reviewedOrderIds}
               ordersLoaded={ordersLoaded}
               ordersError={ordersError}
               sessionLost={sessionLost || Boolean(anonError)}
@@ -2353,8 +2624,43 @@ export default function CustomerPage() {
               tablePaymentDue={isCustomerTablePaymentDue(activeOrders)}
               onRetryOrders={handleRetryOrders}
               onRequestBill={handleRequestBill}
-              onOpenReview={setRatingOrder}
             />
+
+            {/* Post-Payment Meal Rating Section (strictly for paid orders from this visit) */}
+            {postPaymentOrders.length > 0 && (
+              <section aria-label="Rate Your Meal" className="space-y-3">
+                <div className="flex items-center justify-between gap-2">
+                  <h2 className="text-lg font-semibold tracking-tight">
+                    Rate Your Meal
+                  </h2>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setCustomerView('history');
+                      window.scrollTo({ top: 0, behavior: 'smooth' });
+                    }}
+                    className="text-xs font-medium text-neutral-500 dark:text-neutral-400 hover:text-black dark:hover:text-white transition-colors"
+                  >
+                    Order History
+                  </button>
+                </div>
+
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                  {postPaymentOrders.map((order) => (
+                    <MealRatingCard
+                      key={order.id}
+                      order={order}
+                      review={reviewsByOrder[order.id]}
+                      rewardCoupon={rewardCouponsByOrder[order.id]}
+                      reviewsLoaded={reviewsLoaded}
+                      variant="standalone"
+                      totalAmount={computeOrderTotal(order.items, menuMap).total}
+                      onSubmitReview={handleSubmitReview}
+                    />
+                  ))}
+                </div>
+              </section>
+            )}
 
             {/* Menu Search, Categories, and Filters */}
         <section aria-label="Menu" className="space-y-5">
@@ -2689,13 +2995,6 @@ export default function CustomerPage() {
         item={detailItem}
         onClose={() => setDetailItem(null)}
         onAddToCart={(item, qty, note) => updateCart(item, qty, note)}
-      />
-
-      <OrderReviewModal
-        order={ratingOrder}
-        settings={settings}
-        onClose={() => setRatingOrder(null)}
-        onSubmitReview={handleSubmitReview}
       />
 
       {/* WiFi Sheet */}
